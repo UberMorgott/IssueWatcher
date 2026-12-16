@@ -244,6 +244,15 @@ func TestShutdownEndsStreams(t *testing.T) {
 	}
 }
 
+func TestProjectSyncRefreshesOpenThread(t *testing.T) {
+	s, _ := newTestServer(t, 0)
+	br := openStream(t, s)
+	s.syncProgress(syncer.Progress{State: syncer.ProgressDone, Source: "nexus:me", Repo: "Game mod", Changed: 1})
+	if name, data := readEvent(t, br); name != EventDataChanged || data != `{"reason":"sync","repo":"Game mod"}` {
+		t.Fatalf("project changes missing before completion: %s %s", name, data)
+	}
+}
+
 // A burst of progress (a cycle over many projects) is paced: a few sync.status
 // and one data.changed per window, the latest step kept, the tab never dropped.
 func TestSyncEventsArePaced(t *testing.T) {

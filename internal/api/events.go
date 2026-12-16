@@ -76,7 +76,9 @@ func (s *Server) syncProgress(p syncer.Progress) {
 		s.pace.src[p.Source] = sp
 	}
 	final := p.State == syncer.ProgressDone || p.State == syncer.ProgressError
-	if p.Changed > 0 && !final {
+	// A single-project sync reports its changes only on the final step.
+	// A cycle's final total repeats changes already reported per project.
+	if p.Changed > 0 && (!final || p.Repo != "") {
 		if sp.repos == 0 || sp.repo != p.Repo {
 			sp.repos++
 		}

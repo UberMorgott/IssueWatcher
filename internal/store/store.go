@@ -208,8 +208,7 @@ func (s *Store) ApplyItems(ctx context.Context, sourceID, projectID int64, items
 
 // ApplyReconciled is ApplyItems for a project's full read at fullAt: the
 // project's poll state records it (provider.PollState.FullAt) in the same
-// transaction, so the next change check adopts its page fingerprint instead
-// of asking for another full read.
+// transaction for the periodic refresh of older pages.
 func (s *Store) ApplyReconciled(ctx context.Context, sourceID, projectID int64, items []provider.Item, self string, fullAt time.Time) ([]Event, error) {
 	return s.applyItems(ctx, sourceID, projectID, items, self, nil, time.Time{}, fullAt)
 }

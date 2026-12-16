@@ -510,6 +510,9 @@ func (p *Provider) DetectChanges(ctx context.Context, project provider.Project, 
 		parts = append(parts, strconv.Itoa(c.Total), strconv.Itoa(c.Pages))
 		for _, t := range c.Comments {
 			parts = append(parts, t.ID+":"+strconv.Itoa(len(t.Replies)))
+			for _, r := range t.Replies {
+				parts = append(parts, r.ID)
+			}
 		}
 	}
 	ch.Requests++

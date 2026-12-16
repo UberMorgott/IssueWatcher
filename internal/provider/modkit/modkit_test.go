@@ -59,21 +59,20 @@ func TestTitle(t *testing.T) {
 	}
 }
 
-// A fingerprint missing or taken before the last full read is adopted as the
-// baseline (that read stored everything); a legacy fingerprint of unknown age
-// still reconciles.
-func TestPageChangedAdoptsAfterFullRead(t *testing.T) {
+func TestPageChangedAfterFullRead(t *testing.T) {
 	now := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
 	st := provider.PollState{FullAt: now}
-	if modkit.PageChanged(&st, "k", "a", now.Add(time.Minute), time.Hour) {
-		t.Fatal("no fingerprint yet after a full read must be adopted")
+	if !modkit.PageChanged(&st, "k", "a", now.Add(time.Minute), time.Hour) {
+		t.Fatal("the first check may include replies newer than the full read")
 	}
 	st.FullAt = now.Add(2 * time.Minute) // a reconcile after that check
-	if modkit.PageChanged(&st, "k", "b", now.Add(3*time.Minute), time.Hour) {
-		t.Fatal("a fingerprint older than the full read must be adopted")
+	if !modkit.PageChanged(&st, "k", "b", now.Add(3*time.Minute), time.Hour) {
+		t.Fatal("a changed fingerprint after a full read must reconcile")
 	}
-	if !modkit.PageChanged(&st, "k", "c", now.Add(4*time.Minute), time.Hour) {
-		t.Fatal("a change after the full read must reconcile")
+	st.ETags["k@at"] = strconv.FormatInt(now.Unix(), 10)
+	if !modkit.PageChanged(&st, "k", "b", now.Add(4*time.Minute), time.Hour) ||
+		modkit.PageChanged(&st, "k", "b", now.Add(5*time.Minute), time.Hour) {
+		t.Fatal("a previously adopted fingerprint must be rechecked exactly once")
 	}
 	legacy := provider.PollState{ETags: map[string]string{"k": "a", "k@full": strconv.FormatInt(now.Unix(), 10)}}
 	if !modkit.PageChanged(&legacy, "k", "b", now.Add(time.Minute), time.Hour) {

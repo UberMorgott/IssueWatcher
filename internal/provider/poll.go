@@ -28,8 +28,7 @@ type PollState struct {
 	IssuesSince   time.Time         `json:"issuesSince,omitzero"`   // newest item update seen
 	CommentsSince time.Time         `json:"commentsSince,omitzero"` // newest comment update seen
 	// FullAt is the last full read of the project (a reconcile or an overflow
-	// re-read), set by the syncer: a page fingerprint taken before it is
-	// superseded by that read (modkit.PageChanged).
+	// re-read). It bounds the interval between reads of older pages.
 	FullAt time.Time `json:"fullAt,omitzero"`
 }
 

@@ -315,6 +315,34 @@ func TestUploaderAccount(t *testing.T) {
 	}
 }
 
+func TestReplyBetweenReconcileAndFirstCheck(t *testing.T) {
+	e := setup(t)
+	pr := provider.Project{ExternalID: "windrose/147"}
+	st := provider.PollState{FullAt: time.Now().Add(-3 * time.Minute)}
+	for i, author := range []string{"UberMorgott", "bob"} {
+		e.site.mu.Lock()
+		e.site.pages[1][0]["replies"] = []map[string]any{reply(fmt.Sprint(301+i), "103", author, "reply", 31+i)}
+		e.site.mu.Unlock()
+		ch, err := e.prov.DetectChanges(t.Context(), pr, &st)
+		if err != nil || !ch.Overflow {
+			t.Fatalf("missed reply by %s: %+v, %v", author, ch, err)
+		}
+		items, err := e.prov.FullReconcile(t.Context(), pr, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, it := range items {
+			if it.Number == 103 && len(it.Comments) == 1 && it.Comments[0].Author == author {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing reply by %s in thread history", author)
+		}
+	}
+}
+
 func TestDetectChanges(t *testing.T) {
 	e := setup(t)
 	pr := provider.Project{ExternalID: "windrose/147"}

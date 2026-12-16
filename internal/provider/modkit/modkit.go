@@ -76,36 +76,22 @@ func Signature(parts ...string) string {
 	return hex.EncodeToString(h[:12])
 }
 
-// PageChanged stores sig as the page-1 fingerprint under key and reports
-// whether the project must be reconciled: a different fingerprint, none yet
-// with no full read on record (a comment may have landed since), or the last
-// full read (st.FullAt) longer ago than every (a reply on a thread past page 1
-// may not change page 1; 0 = never). A fingerprint missing or taken before the
-// last full read is adopted as the new baseline instead: that read (the
-// syncer's reconcile) already stored everything, so no second full read
-// follows it. Asking for a reconcile stamps FullAt (the syncer restores the
-// state when the reconcile fails).
+// PageChanged requests a full read for missing or changed fingerprints
+// and periodically for older pages. A scheduled reconcile records only
+// its time. The next check may already include newer replies.
 func PageChanged(st *provider.PollState, key, sig string, now time.Time, every time.Duration) bool {
 	if st.ETags == nil {
 		st.ETags = map[string]string{}
 	}
-	prev := st.ETags[key]
-	st.ETags[key] = sig
-	full := st.FullAt
-	if last, err := strconv.ParseInt(st.ETags[key+"@full"], 10, 64); err == nil && full.IsZero() {
-		full = time.Unix(last, 0) // state written before FullAt
-	}
+	// Older builds could save a new fingerprint without storing its replies.
+	_, unverified := st.ETags[key+"@at"]
+	delete(st.ETags, key+"@at")
 	delete(st.ETags, key+"@full")
-	sigAt, sigErr := strconv.ParseInt(st.ETags[key+"@at"], 10, 64)
-	st.ETags[key+"@at"] = strconv.FormatInt(now.Unix(), 10)
-	due := every > 0 && now.Sub(full) >= every
-	switch {
-	case due:
-	case prev != "" && prev == sig:
+	due := every > 0 && now.Sub(st.FullAt) >= every
+	if !unverified && !due && st.ETags[key] == sig {
 		return false
-	case !full.IsZero() && (prev == "" || (sigErr == nil && time.Unix(sigAt, 0).Before(full))):
-		return false // the fingerprint predates the last full read: adopt it
 	}
+	st.ETags[key] = sig
 	st.FullAt = now
 	return true
 }
