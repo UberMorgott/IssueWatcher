@@ -89,7 +89,9 @@ func newReplyNative(t *testing.T, answer func(req browser.Request, save func()) 
 	srv, hc := gqlServer(t, nil)
 	jar, _ := websession.Open(filepath.Join(t.TempDir(), "nexus.json"))
 	_ = jar.Replace([]websession.Cookie{{Name: "nexusmods_session", Value: "x", Domain: ".nexusmods.com", Path: "/"}}, "UA", "UberMorgott", signin.SourceWindow)
-	mgr := signin.New(signin.Spec{Platform: Platform}, jar, nil)
+	mgr := signin.New(signin.Spec{Platform: Platform, Probe: func(_ context.Context, j *websession.Jar) (string, error) {
+		return j.Account(), nil
+	}}, jar, nil)
 	p := New(Options{Native: &NativeOptions{Browser: rs, HTTP: hc, GraphQL: srv.URL + "/v2/graphql", APIRouter: srv.URL + "/graphql", Session: mgr},
 		Author: func() string { return "UberMorgott" }, ReadBackWaits: []time.Duration{time.Millisecond, time.Millisecond}})
 	return p, rs

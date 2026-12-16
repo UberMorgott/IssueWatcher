@@ -72,12 +72,15 @@ type Manager struct {
 	lease *lease
 	gate  chan struct{} // one attempt's checks at a time
 
-	mu      sync.Mutex
-	epoch   uint64 // bumped by Cancel: an older attempt stores nothing
-	waiting bool
-	cancel  context.CancelFunc
-	detail  string // why the last window sign-in ended without a session
-	done    chan struct{}
+	mu             sync.Mutex
+	epoch          uint64 // bumped by Cancel: an older attempt stores nothing
+	waiting        bool
+	signedOut      bool // explicit logout blocks background restore until the next Login
+	rejected       bool // the site refused the stored session before its local expiry
+	onWindowSignIn func()
+	cancel         context.CancelFunc
+	detail         string // why the last window sign-in ended without a session
+	done           chan struct{}
 }
 
 // lease is one browser's sign-in window. The native engines share one
@@ -135,6 +138,12 @@ func (m *Manager) Jar() *websession.Jar { return m.jar }
 
 // SignedIn reports whether the stored session is still live (no network).
 func (m *Manager) SignedIn() bool {
+	m.mu.Lock()
+	unavailable := m.signedOut || m.rejected
+	m.mu.Unlock()
+	if unavailable {
+		return false
+	}
 	if m.spec.SessionCookie == "" {
 		return !m.jar.Empty()
 	}
@@ -155,6 +164,21 @@ const detailCancelled = DetailCancelled
 // Login implements the three-step «Подключить»; a window sign-in returns
 // at once with InProgress (Status reports its end).
 func (m *Manager) Login(ctx context.Context) (provider.Login, error) {
+	return m.attempt(ctx, true)
+}
+
+// Restore checks the saved sign-in and the app's own profile without opening a window.
+func (m *Manager) Restore(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, err := m.attempt(ctx, false)
+	return err
+}
+
+// OnWindowSignIn registers the completion handler before the manager is used.
+func (m *Manager) OnWindowSignIn(f func()) { m.onWindowSignIn = f }
+
+func (m *Manager) attempt(ctx context.Context, interactive bool) (provider.Login, error) {
 	m.mu.Lock()
 	epoch := m.epoch
 	m.mu.Unlock()
@@ -169,11 +193,13 @@ func (m *Manager) Login(ctx context.Context) (provider.Login, error) {
 	case m.waiting:
 		m.mu.Unlock()
 		return m.windowState(), nil
-	case m.epoch != epoch: // cancelled («Выйти») while it waited
+	case m.epoch != epoch || (!interactive && m.signedOut):
 		m.mu.Unlock()
 		return provider.Login{Detail: detailCancelled}, nil
 	}
-	m.detail = ""
+	if interactive {
+		m.detail, m.signedOut = "", false
+	}
 	actx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	m.cancel, m.done = cancel, done
@@ -187,28 +213,40 @@ func (m *Manager) Login(ctx context.Context) (provider.Login, error) {
 		m.mu.Unlock()
 		close(done)
 	}()
-	return m.login(actx, epoch)
+	return m.login(actx, epoch, interactive)
 }
 
-func (m *Manager) login(ctx context.Context, epoch uint64) (provider.Login, error) {
+func (m *Manager) login(ctx context.Context, epoch uint64, interactive bool) (provider.Login, error) {
 	// (1) the stored session.
 	if m.SignedIn() {
 		acc, err := m.spec.Probe(ctx, m.jar)
 		switch {
 		case err == nil:
-			if ok, _ := m.store(epoch, func() error { return m.jar.SetAccount(acc) }); !ok {
+			if ok, err := m.store(epoch, func() error { return m.jar.SetAccount(acc) }); err != nil {
+				return provider.Login{}, err
+			} else if !ok {
 				return provider.Login{Detail: detailCancelled}, nil
 			}
 			return provider.Login{LoggedIn: true, Account: acc, Source: cmp(m.jar.Source(), SourceStored)}, nil
 		case !errors.Is(err, provider.ErrNotSignedIn):
 			return provider.Login{}, err
+		default:
+			m.mu.Lock()
+			m.rejected = true
+			m.mu.Unlock()
 		}
+	}
+	if m.br == nil {
+		return provider.Login{}, browser.ErrNoBrowser
 	}
 	// (2) our profile is already signed in.
 	if acc, ok, err := m.capture(ctx, SourceProfile, epoch); err != nil {
 		return provider.Login{}, err
 	} else if ok {
 		return provider.Login{LoggedIn: true, Account: acc, Source: SourceProfile, Browser: m.br.Name()}, nil
+	}
+	if !interactive {
+		return provider.Login{}, nil
 	}
 	if !m.current(epoch) {
 		return provider.Login{Detail: detailCancelled}, nil
@@ -256,7 +294,11 @@ func (m *Manager) store(epoch uint64, f func() error) (bool, error) {
 	if m.epoch != epoch {
 		return false, nil
 	}
-	return true, f()
+	err := f()
+	if err == nil {
+		m.rejected = false
+	}
+	return true, err
 }
 
 func (m *Manager) windowState() provider.Login {
@@ -274,6 +316,9 @@ func (m *Manager) capture(ctx context.Context, source string, epoch uint64) (str
 		return "", false, nil
 	}
 	cand := websession.Memory(websession.FromBrowser(cks), m.br.UserAgent())
+	if m.spec.SessionCookie != "" && !cand.Live(m.spec.SessionCookie) {
+		return "", false, nil
+	}
 	acc, err := m.spec.Probe(ctx, cand)
 	switch {
 	case errors.Is(err, provider.ErrNotSignedIn):
@@ -298,7 +343,11 @@ func (m *Manager) wait(ctx context.Context, cancel context.CancelFunc, done chan
 		m.lease.release(m)
 		m.mu.Lock()
 		m.waiting, m.cancel, m.done, m.detail = false, nil, nil, detail
+		connected := detail == "" && m.epoch == epoch
 		m.mu.Unlock()
+		if connected && m.onWindowSignIn != nil {
+			m.onWindowSignIn()
+		}
 	}()
 	t := time.NewTicker(m.spec.Interval)
 	defer t.Stop()
@@ -360,6 +409,9 @@ func (m *Manager) Cancel() {
 // Logout clears the stored session and the profile's cookies and storage of
 // the platform.
 func (m *Manager) Logout(ctx context.Context) error {
+	m.mu.Lock()
+	m.signedOut = true
+	m.mu.Unlock()
 	m.Cancel()
 	if err := m.jar.Clear(); err != nil {
 		return err

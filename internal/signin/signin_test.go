@@ -163,6 +163,40 @@ func TestProfileCapture(t *testing.T) {
 	}
 }
 
+func TestRestoreRejectsStaleSessionWithoutOpeningWindow(t *testing.T) {
+	m, fb := newManager(t)
+	if err := m.Jar().Replace([]websession.Cookie{{Name: "sid", Value: "expired", Domain: ".example.com", Path: "/"}}, "UA", "Morgott", SourceWindow); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Restore(t.Context()); err != nil || m.Status().LoggedIn || m.SignedIn() || fb.opened != 0 {
+		t.Fatalf("rejected session: %+v, opened %d, err %v", m.Status(), fb.opened, err)
+	}
+	fb.signIn("fresh")
+	if err := m.Restore(t.Context()); err != nil || !m.Status().LoggedIn || fb.opened != 0 {
+		t.Fatalf("restored session: %+v, opened %d, err %v", m.Status(), fb.opened, err)
+	}
+	if err := m.Logout(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	fb.signIn("fresh")
+	if err := m.Restore(t.Context()); err != nil || m.Status().LoggedIn || fb.opened != 0 {
+		t.Fatalf("restore undid logout: %+v, opened %d, err %v", m.Status(), fb.opened, err)
+	}
+}
+
+func TestRestoreIgnoresUnrelatedCookies(t *testing.T) {
+	m, fb := newManager(t)
+	m.spec.SessionCookie = "required"
+	fb.signIn("good")
+	m.spec.Probe = func(context.Context, *websession.Jar) (string, error) {
+		t.Fatal("unrelated cookies triggered an account request")
+		return "", nil
+	}
+	if err := m.Restore(t.Context()); err != nil || fb.opened != 0 {
+		t.Fatalf("restore opened %d windows, err %v", fb.opened, err)
+	}
+}
+
 func TestWindowCapture(t *testing.T) {
 	m, fb := newManager(t)
 	l, err := m.Login(context.Background())

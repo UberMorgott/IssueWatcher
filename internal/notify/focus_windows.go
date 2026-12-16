@@ -38,11 +38,19 @@ var (
 	focusMu    sync.Mutex
 	focusHwnd  windows.HWND
 	focusTitle string
+	focusPID   uint32
 	focusEnum  = syscall.NewCallback(func(hwnd windows.HWND, _ uintptr) uintptr {
 		if !windows.IsWindowVisible(hwnd) {
 			return 1
 		}
-		if t := windowText(hwnd); IsDashboardTitle(t) {
+		if focusPID != 0 {
+			var pid uint32
+			_, _ = windows.GetWindowThreadProcessId(hwnd, &pid)
+			if pid != focusPID {
+				return 1
+			}
+		}
+		if t := windowText(hwnd); (focusPID != 0 && t != "") || IsDashboardTitle(t) {
 			focusHwnd, focusTitle = hwnd, t
 			return 0 // stop
 		}
@@ -56,10 +64,24 @@ var (
 // clicked the tray icon, its menu or a notification. ok is false when no such
 // window exists (dashboard not the active tab, or no tab open).
 func FocusDashboard() (title string, ok bool) {
+	return focusWindow(0)
+}
+
+// FocusProcessWindow restores and raises the visible window of a launched browser.
+// Windows may deny foreground activation even when the window is visible.
+func FocusProcessWindow(pid uint32) (visible, foreground bool) {
+	if pid == 0 {
+		return false, false
+	}
+	title, ok := focusWindow(pid)
+	return title != "", ok
+}
+
+func focusWindow(pid uint32) (title string, ok bool) {
 	runtime.LockOSThread() // AttachThreadInput below is per OS thread
 	defer runtime.UnlockOSThread()
 	focusMu.Lock()
-	focusHwnd, focusTitle = 0, ""
+	focusHwnd, focusTitle, focusPID = 0, "", pid
 	_ = windows.EnumWindows(focusEnum, nil) // reports an error when the callback stops early
 	found, title := focusHwnd, focusTitle
 	focusMu.Unlock()

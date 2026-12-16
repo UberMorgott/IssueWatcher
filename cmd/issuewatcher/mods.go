@@ -227,6 +227,9 @@ func (m *modPlatforms) apply(cfg config.Settings) {
 // start builds a platform's provider and syncer. m.mu must be held.
 func (m *modPlatforms) start(id string, cfg config.Settings) *modPlatform {
 	p, mgr := m.buildNative(id, func() string { return modConfig(m.cfgs.Get().Providers, id).Author })
+	if mgr != nil {
+		mgr.OnWindowSignIn(func() { m.connected(context.Background(), id) })
+	}
 	s := syncer.New(syncer.Options{Store: m.st, Provider: p, Plan: syncPlan(cfg.Sync), Log: m.log, OnUpdate: m.onUpdate})
 	return &modPlatform{session: mgr, prov: p, syncer: s, cfg: modConfig(cfg.Providers, id)}
 }
@@ -301,6 +304,13 @@ func (m *modPlatforms) Platforms(ctx context.Context) []api.PlatformStatus {
 			ps.State, ps.Error, ps.ErrorCode = api.PlatformError, src.LastError, cmpStr(api.ReasonCode(src.LastError), api.CodeSyncFailed)
 		default:
 			ps.State = api.PlatformUnknown
+		}
+		// A background Nexus check can restore or lose sign-in after the cached check.
+		if mp := m.live[id]; id == nexus.Platform && mp != nil && mp.session != nil && ps.State == api.PlatformConnected {
+			ps.Session = api.SessionNone
+			if l := mp.session.Status(); l.LoggedIn {
+				ps.Session = l.Source
+			}
 		}
 		if synced {
 			ps.LastSync = src.LastSync
@@ -446,13 +456,16 @@ func (m *modPlatforms) Login(ctx context.Context, id string) (api.LoginStatus, e
 	// A window already open: no new one. The native sign-in checks its stored
 	// session itself (with a probe).
 	if res, err := l.LoginStatus(ctx); err == nil && res.InProgress {
-		return m.loginResult(ctx, id, res), nil
+		return m.loginResult(id, res), nil
 	}
 	res, err := l.Login(ctx)
 	if err != nil {
 		return api.LoginStatus{}, err
 	}
-	return m.loginResult(ctx, id, res), nil
+	if res.LoggedIn {
+		m.connected(ctx, id)
+	}
+	return m.loginResult(id, res), nil
 }
 
 // LoginStatus implements api.Platforms: the progress the dashboard polls.
@@ -476,7 +489,7 @@ func (m *modPlatforms) LoginStatus(ctx context.Context, id string) (api.LoginSta
 	if err != nil {
 		return api.LoginStatus{}, err
 	}
-	return m.loginResult(ctx, id, res), nil
+	return m.loginResult(id, res), nil
 }
 
 // CancelLogin implements api.Platforms (Steam QR, a waiting native sign-in).
@@ -529,12 +542,11 @@ func qrStatus(s steam.QRStatus) api.LoginStatus {
 	return out
 }
 
-func (m *modPlatforms) loginResult(ctx context.Context, id string, l provider.Login) api.LoginStatus {
+func (m *modPlatforms) loginResult(id string, l provider.Login) api.LoginStatus {
 	out := api.LoginStatus{Platform: id, State: api.LoginIdle, Account: l.Account}
 	switch {
 	case l.LoggedIn:
 		out.State = api.LoginConnected
-		m.connected(ctx, id)
 	case l.InProgress || l.Window:
 		out.State, out.Via, out.Browser = api.LoginWindow, l.Via, l.ViaBrowser
 	default:
@@ -786,7 +798,7 @@ func (m *modPlatforms) connected(ctx context.Context, id string) {
 		m.mu.Lock()
 		mp := m.live[id]
 		m.mu.Unlock()
-		if np, ok := mp.provOK(); ok && strings.TrimSpace(mp.cfg.Author) == "" {
+		if np, ok := mp.provOK(); ok {
 			if np.Member() > 0 {
 				m.setAuthor(id, strconv.Itoa(np.Member()))
 			} else if mp.session != nil && mp.session.Status().Account != "" {

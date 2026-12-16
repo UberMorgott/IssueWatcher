@@ -192,6 +192,12 @@ var errNotOwner = errors.New("nexus: the mod listing ignored the uploader filter
 // the signed-in member of the stored session,
 // checked against its mods; the name is what comments show as author.
 func (p *Provider) Account(ctx context.Context) (string, error) {
+	// Sync and Check both reach here, even for a configured public uploader.
+	if n := p.opts.Native; n != nil && n.Session != nil {
+		if err := n.Session.Restore(ctx); err != nil {
+			p.opts.Log.Debug("nexus: background sign-in check failed", "err", err)
+		}
+	}
 	u, err := p.uploader(ctx)
 	if err != nil {
 		return "", err

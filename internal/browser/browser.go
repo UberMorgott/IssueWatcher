@@ -35,6 +35,7 @@ type process struct {
 	t      Transport
 	kill   func()
 	exited chan struct{}
+	focus  func() (visible, foreground bool)
 }
 
 // Options configures a Browser.
@@ -67,16 +68,17 @@ type Browser struct {
 
 	op sync.Mutex // one operation at a time (tabs, mode switches)
 
-	mu     sync.Mutex // guards the fields below; never held across CDP calls
-	proc   *process
-	conn   *Conn
-	headed bool
-	exe    Exe
-	ua     *uaOverride
-	tabs   map[string]*tab // origin → loaded tab
-	idle   *time.Timer
-	gen    int
-	closed bool
+	mu          sync.Mutex // guards the fields below; never held across CDP calls
+	proc        *process
+	conn        *Conn
+	headed      bool
+	loginTarget string
+	exe         Exe
+	ua          *uaOverride
+	tabs        map[string]*tab // origin → loaded tab
+	idle        *time.Timer
+	gen         int
+	closed      bool
 	// down is closed once the latest shutdown and every earlier one have
 	// finished: the old process has let go of the profile (nil = none yet).
 	down chan struct{}
@@ -145,6 +147,7 @@ func (b *Browser) stop(ctx context.Context) {
 	b.mu.Lock()
 	p, c := b.proc, b.conn
 	b.proc, b.conn, b.ua = nil, nil, nil
+	b.loginTarget = ""
 	b.tabs = map[string]*tab{}
 	b.gen++
 	if b.idle != nil {
@@ -227,6 +230,8 @@ func (b *Browser) ensure(ctx context.Context, headed bool) (*Conn, error) {
 	}
 	if !headed {
 		args = append(args, "--headless=new")
+	} else {
+		args = append(args, "--window-position=40,40")
 	}
 	args = append(args, b.opts.Args...)
 	args = append(args, "about:blank")
@@ -677,8 +682,7 @@ func (b *Browser) ClearSite(ctx context.Context, domains, origins []string) erro
 	return nil
 }
 
-// OpenWindow switches to the visible browser and opens u in a window
-// (the sign-in page); the window stays until Stop or the idle stop after it.
+// OpenWindow switches to a visible browser and tracks the exact sign-in tab.
 func (b *Browser) OpenWindow(ctx context.Context, u string) error {
 	if _, err := b.allowed(u); err != nil {
 		return err
@@ -689,60 +693,93 @@ func (b *Browser) OpenWindow(ctx context.Context, u string) error {
 	if err != nil {
 		return err
 	}
-	var targets struct {
-		Infos []struct {
-			TargetID string `json:"targetId"`
-			Type     string `json:"type"`
-			URL      string `json:"url"`
-		} `json:"targetInfos"`
+	if err := b.showLogin(ctx, c, u); err != nil {
+		b.stop(ctx)
+		return err
 	}
-	if err := c.Call(ctx, "", "Target.getTargets", nil, &targets); err == nil {
-		for _, t := range targets.Infos {
-			if t.Type == "page" && t.URL == "about:blank" { // the start page: reuse its window
-				var att struct {
-					SessionID string `json:"sessionId"`
+	return nil
+}
+
+func (b *Browser) showLogin(ctx context.Context, c *Conn, u string) error {
+	var targets struct {
+		Infos []struct{ TargetID, Type, URL string } `json:"targetInfos"`
+	}
+	if err := c.Call(ctx, "", "Target.getTargets", nil, &targets); err != nil {
+		return err
+	}
+	var login struct{ TargetID string }
+	for _, t := range targets.Infos {
+		if t.Type == "page" && t.URL == "about:blank" {
+			login.TargetID = t.TargetID
+			break
+		}
+	}
+	if login.TargetID == "" {
+		if err := c.Call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank", "newWindow": true}, &login); err != nil {
+			return err
+		}
+	}
+	var att struct{ SessionID string }
+	if err := c.Call(ctx, "", "Target.attachToTarget", map[string]any{"targetId": login.TargetID, "flatten": true}, &att); err != nil {
+		return err
+	}
+	var nav struct{ ErrorText string }
+	if err := c.Call(ctx, att.SessionID, "Page.navigate", map[string]any{"url": u}, &nav); err != nil {
+		return err
+	}
+	if nav.ErrorText != "" {
+		return fmt.Errorf("browser: sign-in navigation: %s", nav.ErrorText)
+	}
+	if err := c.Call(ctx, "", "Target.activateTarget", map[string]any{"targetId": login.TargetID}, nil); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	p := b.proc
+	if p == nil || b.conn != c {
+		b.mu.Unlock()
+		return ErrClosed
+	}
+	b.loginTarget = login.TargetID
+	b.mu.Unlock()
+	if p.focus != nil {
+		// CDP can report a page before Windows shows its top-level window.
+		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		for {
+			if visible, foreground := p.focus(); visible {
+				if !foreground {
+					b.opts.Log.Warn("sign-in window visible but Windows denied focus")
 				}
-				if err := c.Call(ctx, "", "Target.attachToTarget", map[string]any{"targetId": t.TargetID, "flatten": true}, &att); err == nil {
-					if err := c.Call(ctx, att.SessionID, "Page.navigate", map[string]any{"url": u}, nil); err == nil {
-						_ = c.Call(ctx, "", "Target.activateTarget", map[string]any{"targetId": t.TargetID}, nil)
-						return nil
-					}
-				}
+				break
+			}
+			select {
+			case <-wait.Done():
+				return fmt.Errorf("%w: sign-in window did not appear", ErrClosed)
+			case <-p.exited:
+				return ErrClosed
+			case <-time.After(100 * time.Millisecond):
 			}
 		}
 	}
-	return c.Call(ctx, "", "Target.createTarget", map[string]any{"url": u, "newWindow": true}, nil)
+	return nil
 }
 
-// WindowOpen reports whether the visible browser still shows a page (the
-// user may close the window: the browser then exits).
+// WindowOpen ignores restored tabs and background sync pages.
 func (b *Browser) WindowOpen(ctx context.Context) bool {
 	b.mu.Lock()
-	c, headed := b.conn, b.headed
-	ours := map[string]bool{} // read tabs a sync opened meanwhile are not the sign-in window
-	for _, t := range b.tabs {
-		ours[t.target] = true
-	}
+	c, id := b.conn, b.loginTarget
 	b.mu.Unlock()
-	if c == nil || !headed {
+	if c == nil || id == "" {
 		return false
-	}
-	select {
-	case <-c.Done():
-		return false
-	default:
 	}
 	var targets struct {
-		Infos []struct {
-			TargetID string `json:"targetId"`
-			Type     string `json:"type"`
-		} `json:"targetInfos"`
+		Infos []struct{ TargetID string } `json:"targetInfos"`
 	}
 	if err := c.Call(ctx, "", "Target.getTargets", nil, &targets); err != nil {
 		return false
 	}
 	for _, t := range targets.Infos {
-		if t.Type == "page" && !ours[t.TargetID] {
+		if t.TargetID == id {
 			return true
 		}
 	}

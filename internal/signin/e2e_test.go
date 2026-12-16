@@ -49,6 +49,11 @@ func TestRealWindowSignIn(t *testing.T) {
 	if !l.LoggedIn || l.Account != "Tester" || br.Headed() {
 		t.Fatalf("after window sign-in: %+v, headed=%v", l, br.Headed())
 	}
+	// A later sync with only the app profile available restores access headlessly.
+	resumed := New(m.spec, websession.Memory(nil, ""), br)
+	if err := resumed.Restore(t.Context()); err != nil || resumed.Status().Source != SourceProfile || br.Headed() {
+		t.Fatalf("background restore: %+v, headed=%v, err=%v", resumed.Status(), br.Headed(), err)
+	}
 	if err := m.Logout(context.Background()); err != nil {
 		t.Fatal(err)
 	}

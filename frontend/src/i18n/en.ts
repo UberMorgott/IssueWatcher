@@ -869,7 +869,7 @@ const en = {
     qrAlt: 'Steam sign-in QR code',
     save: 'Save',
     saved: 'Saved',
-    nexusText: 'Posts threads and bug reports of your mods. Sign-in: replies.',
+    nexusText: 'Replies to posts and bug reports require a website sign-in. IssueWatcher checks it during sync. The API key is for publishing mods.',
     nexusAuthor: 'Uploader account (default: the signed-in one)',
     nexusAuthorHint: 'If another account uploaded the mods: its name or member id.',
     nexusKey: {

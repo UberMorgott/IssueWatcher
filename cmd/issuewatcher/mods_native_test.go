@@ -133,6 +133,48 @@ func withNative(t *testing.T, m *modPlatforms, dir string) map[string]*fakeWindo
 	return windows
 }
 
+func TestNexusSyncRestoresProfileWithoutDashboard(t *testing.T) {
+	m, cfgs, _, dir := newTestPlatforms(t)
+	windows := withNative(t, m, dir)
+	on, err := cfgs.Patch(cfgs.Get().Revision, []byte(`{"providers":{"nexus":{"enabled":true,"author":"UberMorgott"}}}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.apply(on)
+	if p, err := m.Check(t.Context(), nexus.Platform); err != nil || p.Session != api.SessionNone {
+		t.Fatalf("public reads: %+v, %v", p, err)
+	}
+	fw := windows[nexus.Platform]
+	fw.mu.Lock()
+	fw.signed = true
+	fw.mu.Unlock()
+	if _, err := m.live[nexus.Platform].prov.Account(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if p := platformState(t, m, nexus.Platform); p.Session != api.SessionProfile || fw.WindowOpen(t.Context()) {
+		t.Fatalf("background restore: %+v", p)
+	}
+}
+
+func TestNexusWindowCompletesWithoutPolling(t *testing.T) {
+	m, cfgs, _, dir := newTestPlatforms(t)
+	withNative(t, m, dir)
+	if l, err := m.Login(t.Context(), nexus.Platform); err != nil || l.State != api.LoginWindow {
+		t.Fatalf("login %+v, %v", l, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p := platformState(t, m, nexus.Platform)
+		if p.State == api.PlatformConnected && p.Session == api.SessionWindow && cfgs.Get().Providers.Nexus.Author == "UberMorgott" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no automatic check after login: %+v", p)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // «Подключить» on each native platform: switched on, the sign-in window opens,
 // the session is captured once the user signed in, the card says «Подключено
 // как X» with the session source.

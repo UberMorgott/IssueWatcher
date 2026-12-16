@@ -26,6 +26,8 @@ type fakeChrome struct {
 	failAttach atomic.Bool
 	closed     atomic.Int32
 	pages      []string // Target.getTargets: page target ids
+	focus      func() (bool, bool)
+	navError   string
 }
 
 func (f *fakeChrome) start(_ string, args []string) (*process, error) {
@@ -38,6 +40,7 @@ func (f *fakeChrome) start(_ string, args []string) (*process, error) {
 	cr, pw := io.Pipe()
 	pr, cw := io.Pipe()
 	p := &process{t: NewPipeTransport(cr, cw, 0, cr, cw), kill: func() { _ = pw.Close(); _ = pr.Close() }, exited: make(chan struct{})}
+	p.focus = f.focus
 	go func() {
 		<-crash
 		_ = pw.CloseWithError(errors.New("crashed"))
@@ -84,7 +87,7 @@ func (f *fakeChrome) serve(r io.Reader, w *io.PipeWriter, exited chan struct{}) 
 				f.uaSet.Add(1)
 			}
 		case "Page.navigate":
-			send(map[string]any{"id": m.ID, "sessionId": m.SessionID, "result": map[string]string{"frameId": "F"}})
+			send(map[string]any{"id": m.ID, "sessionId": m.SessionID, "result": map[string]string{"frameId": "F", "errorText": f.navError}})
 			send(map[string]any{"method": "Page.domContentEventFired", "sessionId": m.SessionID, "params": map[string]any{}})
 			continue
 		case "Runtime.evaluate":
@@ -112,7 +115,11 @@ func (f *fakeChrome) serve(r io.Reader, w *io.PipeWriter, exited chan struct{}) 
 			f.mu.Lock()
 			infos := []map[string]string{}
 			for _, id := range f.pages {
-				infos = append(infos, map[string]string{"targetId": id, "type": "page", "url": "https://www.example.com/"})
+				url := "https://www.example.com/"
+				if id == "LOGIN" {
+					url = "about:blank"
+				}
+				infos = append(infos, map[string]string{"targetId": id, "type": "page", "url": url})
 			}
 			f.mu.Unlock()
 			result = map[string]any{"targetInfos": infos}
@@ -392,10 +399,31 @@ func TestWindowOpenIgnoresReadTabs(t *testing.T) {
 		t.Fatal("sign-in tab open: WindowOpen = false")
 	}
 	f.mu.Lock()
-	f.pages = []string{"T1"}
+	f.pages = []string{"T1", "restored"}
 	f.mu.Unlock()
 	if b.WindowOpen(ctx) {
-		t.Fatal("only the read tab left: WindowOpen = true")
+		t.Fatal("unrelated tabs kept the sign-in open")
+	}
+}
+
+func TestLoginWaitsForVisibleWindow(t *testing.T) {
+	f, b := newFake(t)
+	attempts := 0
+	f.focus = func() (bool, bool) {
+		attempts++
+		return attempts > 1, true
+	}
+	if err := b.OpenWindow(t.Context(), "https://www.example.com/login"); err != nil || attempts != 2 {
+		t.Fatalf("focus attempts = %d, error = %v", attempts, err)
+	}
+}
+
+func TestLoginNavigationFailed(t *testing.T) {
+	f, b := newFake(t)
+	f.navError = "net::ERR_NAME_NOT_RESOLVED"
+	err := b.OpenWindow(t.Context(), "https://www.example.com/login")
+	if err == nil || !strings.Contains(err.Error(), f.navError) || b.Running() {
+		t.Fatalf("navigation failure left a browser waiting: running=%v, err=%v", b.Running(), err)
 	}
 }
 

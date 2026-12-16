@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/UberMorgott/issuewatcher/internal/notify"
 )
 
 const processSuspendResume = 0x0800 // PROCESS_SUSPEND_RESUME (not in x/sys/windows)
@@ -62,7 +64,7 @@ func startPipe(exe string, args []string) (*process, error) {
 		_ = fromBrowserR.Close()
 		return nil, err
 	}
-	p := &process{kill: tree.kill, exited: make(chan struct{})}
+	p := tree.process()
 	p.t = NewPipeTransport(fromBrowserR, toBrowserW, MaxFrame, toBrowserW, fromBrowserR)
 	go func() {
 		_ = cmd.Wait()
@@ -75,6 +77,13 @@ func startPipe(exe string, args []string) (*process, error) {
 type procTree struct {
 	mu  sync.Mutex
 	job windows.Handle
+	pid uint32
+}
+
+func (p *procTree) process() *process {
+	return &process{kill: p.kill, exited: make(chan struct{}), focus: func() (bool, bool) {
+		return notify.FocusProcessWindow(p.pid)
+	}}
 }
 
 func adopt(cmd *exec.Cmd) (*procTree, error) {
@@ -105,7 +114,7 @@ func adopt(cmd *exec.Cmd) (*procTree, error) {
 		_ = windows.CloseHandle(job)
 		return nil, fmt.Errorf("browser: resume: NTSTATUS 0x%08x", st)
 	}
-	return &procTree{job: job}, nil
+	return &procTree{job: job, pid: pid}, nil
 }
 
 func (p *procTree) kill() {
@@ -133,7 +142,7 @@ func startPlain(exe string, args []string) (*process, error) {
 		_ = cmd.Process.Kill()
 		return nil, err
 	}
-	p := &process{kill: tree.kill, exited: make(chan struct{})}
+	p := tree.process()
 	go func() {
 		_ = cmd.Wait()
 		close(p.exited)
