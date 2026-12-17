@@ -447,11 +447,21 @@ func applyItem(ctx context.Context, tx *sql.Tx, sourceID, projectID int64, pr pr
 	if it.Open {
 		status = "open"
 	}
+	platform, _, _ := strings.Cut(pr.key, ":")
 	var hidden, resolved bool
-	if kind == KindComment { // open = waiting for the owner's answer
+	switch {
+	case kind == KindComment: // open = waiting for the owner's answer
 		var answered bool
 		hidden, answered, resolved = threadState(it, st, self)
+		if !it.Open {
+			resolved = false
+		}
 		if hidden || answered || resolved {
+			status = "closed"
+		}
+	case kind == KindBug && platform == "factorio" && it.Open && st != nil && st.resolved:
+		_, _, resolved = threadState(it, st, self)
+		if resolved {
 			status = "closed"
 		}
 	}
@@ -465,17 +475,16 @@ func applyItem(ctx context.Context, tx *sql.Tx, sourceID, projectID int64, pr pr
 	}
 
 	var (
-		id         int64
-		oldStatus  string
-		oldUpdated string
+		id        int64
+		oldStatus string
 	)
 	existed := st != nil
 	if existed {
-		id, oldStatus, oldUpdated = st.id, st.status, st.updated
+		id, oldStatus = st.id, st.status
 	}
-	changed = !existed || oldStatus != status || oldUpdated != ts(it.UpdatedAt)
 	fields := [15]any{projectID, kind, it.Number, it.Title, it.Body, it.URL, it.Author, status, it.RawStatus,
 		string(lj), ts(it.CreatedAt), ts(it.UpdatedAt), ts(it.ClosedAt), hidden, resolved}
+	changed = !existed || fields != st.fields
 	args := fields[:]
 	switch {
 	case existed && fields == st.fields:
@@ -496,7 +505,6 @@ func applyItem(ctx context.Context, tx *sql.Tx, sourceID, projectID int64, pr pr
 	}
 
 	base := Event{ItemID: id, ItemKind: kind, Project: pr.key, Repo: pr.name, Number: it.Number, Title: it.Title}
-	platform, _, _ := strings.Cut(pr.key, ":")
 	itemEvent := platform + ":" + it.ExternalID
 	if !baseline && !existed && it.Author != self {
 		e := base
@@ -669,9 +677,11 @@ func (s *Store) SetRead(ctx context.Context, ids []int64, read bool) (int, error
 const answeredSQL = `coalesce((SELECT c.author FROM comments c WHERE c.item_id = items.id ORDER BY c.created_at DESC, c.id DESC LIMIT 1), items.author)
 	= (SELECT nullif(account, '') FROM sources WHERE id = items.source_id)`
 
-// SetResolved sets the local «Решено» flag of comment threads ids (other kinds
-// are left alone) and returns how many changed. Resolved threads are closed
-// and read; reopening one makes it wait again unless the owner answered last.
+// SetResolved sets the local «Решено» flag of comment threads and Factorio bug
+// reports (platforms with native open/close are left alone) and returns how
+// many changed. Resolved items are closed and read; reopening a comment thread
+// makes it wait again unless closed or answered last, while reopening a
+// Factorio bug returns it to open.
 func (s *Store) SetResolved(ctx context.Context, ids []int64, resolved bool) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
@@ -681,10 +691,17 @@ func (s *Store) SetResolved(ctx context.Context, ids []int64, resolved bool) (in
 		return 0, err
 	}
 	q := `UPDATE items SET resolved = 1, status = 'closed', unread = 0
-		WHERE kind = 'comment' AND resolved = 0 AND id IN (SELECT value FROM json_each(?))`
+		WHERE resolved = 0 AND id IN (SELECT value FROM json_each(?))
+			AND ((kind = 'comment' AND closed_at = '')
+				OR (kind = 'bug' AND status = 'open' AND source_id IN (SELECT id FROM sources WHERE platform = 'factorio')))`
 	if !resolved {
-		q = `UPDATE items SET resolved = 0, status = CASE WHEN hidden = 1 OR ` + answeredSQL + ` THEN 'closed' ELSE 'open' END
-			WHERE kind = 'comment' AND resolved = 1 AND id IN (SELECT value FROM json_each(?))`
+		q = `UPDATE items SET resolved = 0, status = CASE
+				WHEN kind = 'comment' AND (hidden = 1 OR closed_at <> '' OR ` + answeredSQL + `) THEN 'closed'
+				ELSE 'open'
+			END
+			WHERE resolved = 1 AND id IN (SELECT value FROM json_each(?))
+				AND (kind = 'comment'
+					OR (kind = 'bug' AND source_id IN (SELECT id FROM sources WHERE platform = 'factorio')))`
 	}
 	res, err := s.db.ExecContext(ctx, q, string(b))
 	if err != nil {

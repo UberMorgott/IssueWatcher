@@ -28,7 +28,7 @@ const thread = computed(() => props.item.kind === 'comment')
 /** GitHub rows show #N; bug reports their kind; comment threads nothing (the Comments page says it). */
 const ref_ = computed(() => (thread.value ? '' : mod.value ? t('platforms.kindOne.' + (props.item.kind || 'comment')) : '#' + props.item.number))
 /** Comment thread state: waiting for the owner's answer, answered, or resolved («Решено», local). */
-const threadState = computed(() => (!thread.value ? '' : props.item.resolved ? 'resolved' : props.item.state === 'open' ? 'waiting' : 'answered'))
+const threadState = computed(() => (!thread.value || props.item.closedAt ? '' : props.item.resolved ? 'resolved' : props.item.state === 'open' ? 'waiting' : 'answered'))
 const stateIcon = computed(() => {
   if (threadState.value === 'waiting') return 'pi pi-clock'
   if (threadState.value === 'answered') return 'pi pi-reply'
@@ -81,7 +81,7 @@ const outcome = computed(() => (live.value ? jobOutcome(live.value) : (props.ite
         <span
           class="state-icon"
           :class="item.state"
-          :title="threadState ? t('comments.state.' + threadState) : undefined"
+          :title="threadState ? t('comments.state.' + threadState) : item.resolved ? t('comments.state.resolved') : undefined"
         ><i :class="stateIcon" /></span>
         <span class="t-main">
           <span class="t-line">

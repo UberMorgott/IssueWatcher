@@ -107,9 +107,9 @@ function onLive(name: LiveEventName, data: unknown) {
       app.onSyncStatus(data as SyncProgress | null)
       return
     case 'data.changed': {
-      // A bulk read / resolve names no single item: views re-check every loaded row.
+      // Sync or bulk read / resolve names no single item: views re-check every loaded row.
       const c = (data as DataChange | null) ?? undefined
-      app.invalidate(c && !c.itemId && ['read', 'unread', 'resolve'].includes(c.reason) ? undefined : c)
+      app.invalidate(c && !c.itemId && ['sync', 'read', 'unread', 'resolve'].includes(c.reason) ? undefined : c)
       return
     }
     case 'job.changed': {

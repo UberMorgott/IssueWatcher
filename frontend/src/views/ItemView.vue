@@ -26,7 +26,7 @@ import { absTime, num, relTime } from '../lib/format'
 import { useCrumbs } from '../lib/crumbs'
 import { useChunks } from '../lib/chunks'
 import { commentsCache, itemCache, itemJobsCache } from '../lib/cache'
-import { isModPlatform, itemRef, platformName, replyLength, replyLimit, replyTooLong } from '../lib/platforms'
+import { canLocalResolve, isModPlatform, itemRef, platformName, replyLength, replyLimit, replyTooLong } from '../lib/platforms'
 import { currentItemKind } from '../lib/currentItem'
 import { typing } from '../lib/shortcuts'
 
@@ -127,9 +127,10 @@ onBeforeUnmount(() => {
 /** Comment thread state: waiting for the owner's answer, answered (owner wrote last) or resolved («Решено», local). */
 const threadState = computed(() => {
   const it = item.value
-  if (!it || it.kind !== 'comment') return ''
+  if (!it || it.kind !== 'comment' || it.closedAt) return ''
   return it.resolved ? 'resolved' : it.state === 'open' ? 'waiting' : 'answered'
 })
+const canResolve = computed(() => !!item.value && canLocalResolve(item.value))
 const marking = ref(false)
 async function markUnread() {
   const it = item.value
@@ -177,7 +178,10 @@ async function setResolved(resolved: boolean) {
     toast.add({ severity: 'error', summary: t('issues.bulkFailed'), detail: itemRef(it), life: 5000 })
     return
   }
-  toast.add({ severity: 'success', summary: t(resolved ? 'comments.resolvedToast' : 'comments.reopenedToast', 1), detail: itemRef(it), life: 3000 })
+  if (r.data.changed > 0) {
+    const key = resolved ? 'comments.resolvedToast' : isComment.value ? 'comments.reopenedToast' : 'item.reopenedToast'
+    toast.add({ severity: 'success', summary: t(key, 1), detail: itemRef(it), life: 3000 })
+  }
   void load(true)
   void app.loadRepos()
 }
@@ -441,20 +445,20 @@ const avatar = (login: string) => (login && !mod.value ? `https://github.com/${e
               :class="item.state"
             >
               <i :class="item.state === 'closed' ? 'pi pi-check-circle' : 'pi pi-circle'" />
-              {{ item.state === 'closed' ? t('item.closed') : t('item.open') }}
+              {{ item.resolved ? t('comments.state.resolved') : item.state === 'closed' ? t('item.closed') : t('item.open') }}
             </span>
             <span class="muted">{{ isComment ? t('words.replies', item.comments) : t('words.comments', item.comments) }}</span>
           </div>
         </div>
         <Button
-          v-if="threadState"
-          :label="threadState === 'resolved' ? t('comments.reopen') : t('comments.resolve')"
-          :icon="threadState === 'resolved' ? 'pi pi-undo' : 'pi pi-check'"
+          v-if="canResolve"
+          :label="item.resolved ? (isComment ? t('comments.reopen') : t('item.reopen')) : t('comments.resolve')"
+          :icon="item.resolved ? 'pi pi-undo' : 'pi pi-check'"
           :loading="marking"
           severity="secondary"
           outlined
           size="small"
-          @click="setResolved(threadState !== 'resolved')"
+          @click="setResolved(!item.resolved)"
         />
         <Button
           v-if="item.state === 'open' && !item.unread"

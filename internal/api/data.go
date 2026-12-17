@@ -28,7 +28,7 @@ import (
 //	POST /api/items/{id}/read            clear unread (tray badge)
 //	POST /api/items/{id}/unread          set unread again (open items only)
 //	POST /api/items/read {ids, unread}   bulk read (unread=true: mark unread) → {changed}
-//	POST /api/items/resolve {ids, resolved}  local «Решено» flag of comment threads → {changed}
+//	POST /api/items/resolve {ids, resolved}  local «Решено» flag of comment threads and Factorio bugs → {changed}
 //	POST /api/items/{id}/comments {body} reply on the platform
 //	GET  /api/stats?project=&weeks=      totals + weekly series (issues and bug reports; comment threads apart); per-project totals when project omitted
 //	GET  /api/sync   POST /api/sync       poller status / sync now
@@ -343,7 +343,7 @@ func (s *Server) handleReadMany(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleResolve sets ({ids, resolved: true}) or clears the local «Решено» flag
-// of comment threads → {changed}. Nothing is sent to the platform.
+// of comment threads and Factorio bugs → {changed}. Nothing is sent to the platform.
 func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	ids, resolved, ok := itemIDs(w, r, "resolved")
 	if !ok {

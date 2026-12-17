@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -64,12 +65,20 @@ type Options struct {
 	Keys *Keys
 }
 
+// rowSnap records page 1's fingerprint and per-thread title/category from the
+// last completed SyncItems so delta syncs still catch title/category edits.
+type rowSnap struct {
+	sig  string
+	rows map[string]string // thread id → title + "\x00" + category
+}
+
 // Provider implements provider.Provider, provider.Poller and (with Options.Keys) provider.Publisher.
 type Provider struct {
 	opts Options
 
 	mu      sync.Mutex
 	full    map[string]time.Time // project → last full sweep (this run)
+	rowSnap map[string]rowSnap   // project → last synced page-1 metadata
 	threads sync.Map             // item id → *sync.Mutex (one write at a time)
 	mods    sync.Map             // thread id → mod name (read this run)
 }
@@ -91,7 +100,7 @@ func New(opts Options) *Provider {
 	if opts.ReadBackWaits == nil {
 		opts.ReadBackWaits = []time.Duration{5 * time.Second, 10 * time.Second}
 	}
-	return &Provider{opts: opts, full: map[string]time.Time{}}
+	return &Provider{opts: opts, full: map[string]time.Time{}, rowSnap: map[string]rowSnap{}}
 }
 
 // Platform implements provider.Provider.
@@ -284,6 +293,22 @@ func (p *Provider) ReadDiscussion(ctx context.Context, mod, thread string) ([]pr
 	return items, nil
 }
 
+// closedTitleRe matches a leading [CLOSE] / [CLOSED] tag (the portal has no native close).
+var closedTitleRe = regexp.MustCompile(`(?i)^\s*\[\s*closed?\s*\]`)
+
+func isClosedTitle(title string) bool { return closedTitleRe.MatchString(title) }
+
+func rowMeta(r row) string { return r.Title + "\x00" + r.Category }
+
+func listSig(last int, rows []row) string {
+	parts := make([]string, 1, 1+len(rows))
+	parts[0] = fmt.Sprint(last)
+	for _, r := range rows {
+		parts = append(parts, fmt.Sprintf("%s\x00%d\x00%s\x00%s\x00%s", r.ID, r.Replies, r.Last, r.Category, r.Title))
+	}
+	return modkit.Signature(parts...)
+}
+
 // threadItem builds the item: the first message is the body, the rest are
 // comments with external id <thread>/<time> (+ "#n" on a collision).
 func threadItem(mod string, r row, msgs []message) provider.Item {
@@ -292,7 +317,7 @@ func threadItem(mod string, r row, msgs []message) provider.Item {
 		kind = store.KindBug
 	}
 	u := threadURL(mod, r.ID)
-	it := provider.Item{ExternalID: itemID(r.ID), Kind: kind, Title: r.Title, URL: u, Author: r.Author, Open: true,
+	it := provider.Item{ExternalID: itemID(r.ID), Kind: kind, Title: r.Title, URL: u, Author: r.Author, Open: !isClosedTitle(r.Title),
 		RawStatus: r.Category, CreatedAt: parseTime(r.Posted), UpdatedAt: parseTime(r.Last)}
 	if it.Title == "" {
 		it.Title = "(untitled)"
@@ -319,6 +344,9 @@ func threadItem(mod string, r row, msgs []message) provider.Item {
 		it.UpdatedAt = modkit.Latest(it.UpdatedAt, at)
 	}
 	it.UpdatedAt = modkit.Latest(it.UpdatedAt, it.CreatedAt)
+	if !it.Open {
+		it.ClosedAt = it.UpdatedAt
+	}
 	return it
 }
 
@@ -338,16 +366,29 @@ func (p *Provider) SyncItems(ctx context.Context, project provider.Project, sinc
 	now := p.opts.Now()
 	p.mu.Lock()
 	full := since.IsZero() || now.Sub(p.full[mod]) >= FullEvery
+	prevSnap := p.rowSnap[mod].rows
 	p.mu.Unlock()
 	seen := map[string]bool{}
-	var items []provider.Item
-	done := false
+	var (
+		items     []provider.Item
+		page1Sig  string
+		page1Rows map[string]string
+		done      bool
+	)
 	for page, last := 1, 1; page <= last && page <= maxPages && !done; page++ {
 		rows, lp, err := p.listPage(ctx, mod, page)
 		if err != nil {
 			return nil, fmt.Errorf("discussion page %d: %w", page, err)
 		}
 		last = lp
+		if page == 1 {
+			page1Sig = listSig(last, rows)
+			page1Rows = make(map[string]string, len(rows))
+			for _, r := range rows {
+				page1Rows[r.ID] = rowMeta(r)
+			}
+		}
+		pastCutoff := false
 		for _, r := range rows {
 			if seen[r.ID] { // pages shifted by a new message: already read
 				continue
@@ -355,8 +396,16 @@ func (p *Provider) SyncItems(ctx context.Context, project provider.Project, sinc
 			seen[r.ID] = true
 			p.mods.Store(r.ID, mod)
 			if !full && parseTime(r.Last).Before(since.Add(-overlap)) {
-				done = true
-				break
+				pastCutoff = true
+				if page > 1 {
+					done = true
+					break
+				}
+				// Page 1 is already fetched: still re-read threads whose title
+				// (e.g. [CLOSE]) or category changed without a new reply.
+				if prevSnap != nil && prevSnap[r.ID] == rowMeta(r) {
+					continue
+				}
 			}
 			it, ok, err := p.thread(ctx, mod, r)
 			if err != nil {
@@ -366,32 +415,48 @@ func (p *Provider) SyncItems(ctx context.Context, project provider.Project, sinc
 				items = append(items, it)
 			}
 		}
+		if pastCutoff {
+			done = true
+		}
 		if len(rows) == 0 {
 			break
 		}
 	}
+	p.mu.Lock()
 	if full {
-		p.mu.Lock()
 		p.full[mod] = now
-		p.mu.Unlock()
 	}
+	if page1Rows != nil {
+		p.rowSnap[mod] = rowSnap{sig: page1Sig, rows: page1Rows}
+	}
+	p.mu.Unlock()
 	slices.SortStableFunc(items, func(a, b provider.Item) int { return a.UpdatedAt.Compare(b.UpdatedAt) })
 	return items, nil
 }
 
 // DetectChanges implements provider.Poller: page 1 of the list (thread ids,
-// reply counts, last-message times) against the last fingerprint.
+// reply counts, last-message times, categories, titles) against the last fingerprint.
 func (p *Provider) DetectChanges(ctx context.Context, project provider.Project, st *provider.PollState) (provider.Changes, error) {
 	ch := provider.Changes{Requests: 1}
 	rows, last, err := p.listPage(ctx, project.ExternalID, 1)
 	if err != nil {
 		return ch, err
 	}
-	parts := []string{fmt.Sprint(last)}
-	for _, r := range rows {
-		parts = append(parts, fmt.Sprintf("%s:%d:%s:%s", r.ID, r.Replies, r.Last, r.Category))
+	sig := listSig(last, rows)
+	var prevETag string
+	if st != nil && st.ETags != nil {
+		prevETag = st.ETags[sigKey]
 	}
-	ch.Overflow = modkit.PageChanged(st, sigKey, modkit.Signature(parts...), p.opts.Now(), FullEvery)
+	ch.Overflow = modkit.PageChanged(st, sigKey, sig, p.opts.Now(), FullEvery)
+	if ch.Overflow && prevETag != "" {
+		// If a prior SyncItems updated rowSnap but ApplyChecked rolled back st,
+		// drop the snapshot so the retry re-reads page 1 instead of skipping it.
+		p.mu.Lock()
+		if p.rowSnap[project.ExternalID].sig != prevETag {
+			delete(p.rowSnap, project.ExternalID)
+		}
+		p.mu.Unlock()
+	}
 	return ch, nil
 }
 

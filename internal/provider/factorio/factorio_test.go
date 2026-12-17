@@ -235,6 +235,110 @@ func TestListProjectsAndSync(t *testing.T) {
 	}
 }
 
+func TestClosedTitleAndRenameDetection(t *testing.T) {
+	for _, tc := range []struct {
+		title string
+		open  bool
+	}{
+		{"[CLOSE]Crash", false},
+		{"[CLOSED] Crash", false},
+		{"  [close] lower", false},
+		{"[ Closed ] spaced", false},
+		{"[WIP]Incompatible", true},
+		{"Wires", true},
+		{"Not [CLOSE] leading", true},
+	} {
+		it := threadItem("m", row{ID: "6ab8e16ca3e387a150232548", Title: tc.title, Category: "Bugs",
+			Posted: "2026-09-27T09:27:08.720000", Last: "2026-09-28T21:08:52.319000"}, nil)
+		if it.Open != tc.open || (!tc.open && !it.ClosedAt.Equal(it.UpdatedAt)) || (tc.open && !it.ClosedAt.IsZero()) {
+			t.Errorf("title %q: Open=%v ClosedAt=%v", tc.title, it.Open, it.ClosedAt)
+		}
+	}
+
+	pt := newPortal(t)
+	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
+	clock := now
+	p := pt.provider(Options{Now: func() time.Time { return clock }})
+	ctx := context.Background()
+	lb := provider.Project{ExternalID: "auto-build-and-deconstruct"}
+
+	// Baseline sync + DetectChanges fingerprint.
+	if items, err := p.SyncItems(ctx, lb, time.Time{}); err != nil || len(items) != 27 {
+		t.Fatalf("baseline: %d %v", len(items), err)
+	}
+	var st provider.PollState
+	if ch, err := p.DetectChanges(ctx, lb, &st); err != nil || !ch.Overflow {
+		t.Fatalf("first detect: %+v %v", ch, err)
+	}
+	clock = now.Add(5 * time.Minute)
+	if ch, err := p.DetectChanges(ctx, lb, &st); err != nil || ch.Overflow {
+		t.Fatalf("unchanged detect: %+v %v", ch, err)
+	}
+
+	// Rename an older page-1 thread ("Mod improvement suggestions") to [CLOSE]... without changing Last.
+	cursor := time.Date(2026, 9, 28, 21, 8, 52, 316000000, time.UTC)
+	origList := pt.list[1]
+	pt.mu.Lock()
+	pt.list[1] = strings.Replace(origList, ">Mod improvement suggestions<", ">[CLOSE]Mod improvement suggestions<", 1)
+	pt.hits = map[string]int{}
+	pt.mu.Unlock()
+
+	prevSt := st
+	prevSt.ETags = map[string]string{sigKey: st.ETags[sigKey]}
+	clock = now.Add(10 * time.Minute)
+	if ch, err := p.DetectChanges(ctx, lb, &st); err != nil || !ch.Overflow {
+		t.Fatalf("rename detect: %+v %v", ch, err)
+	}
+	items, err := p.FullReconcile(ctx, lb, cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *provider.Item
+	for i := range items {
+		if items[i].ExternalID == "thread:6a72314f1beafec9c99dd911" {
+			got = &items[i]
+		}
+	}
+	if got == nil || got.Open || got.ClosedAt.IsZero() {
+		t.Fatalf("renamed thread not closed: %+v (items=%d)", got, len(items))
+	}
+	if len(items) > 2 { // only newest-at-cursor + renamed thread, not all 27
+		t.Fatalf("delta read too many threads: %d", len(items))
+	}
+
+	// Rollback simulation: if ApplyChecked failed and st rolled back to prevSt,
+	// next DetectChanges drops rowSnap so FullReconcile re-reads the renamed thread.
+	clock = now.Add(15 * time.Minute)
+	if ch, err := p.DetectChanges(ctx, lb, &prevSt); err != nil || !ch.Overflow {
+		t.Fatalf("rollback detect: %+v %v", ch, err)
+	}
+	if items, err = p.FullReconcile(ctx, lb, cursor); err != nil || len(items) != 27 {
+		t.Fatalf("rollback reconcile: %d %v", len(items), err)
+	}
+
+	// Rename back (remove [CLOSE]) without a new reply -> reopens on delta.
+	pt.mu.Lock()
+	pt.list[1] = origList
+	pt.mu.Unlock()
+	clock = now.Add(20 * time.Minute)
+	if ch, err := p.DetectChanges(ctx, lb, &st); err != nil || !ch.Overflow {
+		t.Fatalf("reopen detect: %+v %v", ch, err)
+	}
+	items, err = p.FullReconcile(ctx, lb, cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	for i := range items {
+		if items[i].ExternalID == "thread:6a72314f1beafec9c99dd911" {
+			got = &items[i]
+		}
+	}
+	if got == nil || !got.Open || !got.ClosedAt.IsZero() {
+		t.Fatalf("reopened thread: %+v", got)
+	}
+}
+
 // TestReadDiscussionByURL: one thread or the whole mod, read without a sync and
 // without moving the hourly full-sweep clock.
 func TestReadDiscussionByURL(t *testing.T) {

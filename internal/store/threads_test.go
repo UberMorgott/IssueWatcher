@@ -122,6 +122,134 @@ func TestCommentThreadStates(t *testing.T) {
 	}
 }
 
+func TestFactorioBugResolveAndClose(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "iw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	s := New(db)
+
+	facSrc, err := s.UpsertSource(ctx, "factorio", "me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	facProjs, err := s.SyncProjects(ctx, facSrc, []provider.Project{{ExternalID: "my-mod", Name: "My Mod", URL: "https://mods.factorio.com/mod/my-mod"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghSrc, _ := s.UpsertSource(ctx, "github", "me")
+	ghProjs, _ := s.SyncProjects(ctx, ghSrc, []provider.Project{{ExternalID: "me/mod", Name: "me/mod", URL: "https://github.com/me/mod"}})
+	nxSrc, _ := s.UpsertSource(ctx, "nexus", "me")
+	nxProjs, _ := s.SyncProjects(ctx, nxSrc, []provider.Project{{ExternalID: "g/1", Name: "Nexus Mod", URL: "https://www.nexusmods.com/g/mods/1"}})
+
+	h := t0.Add(time.Hour)
+	facBug := func(ext string, n int, open bool, replies ...provider.Comment) provider.Item {
+		it := item(ext, n, open, t0, replies...)
+		it.Kind, it.Author, it.Labels = KindBug, "bob", nil
+		if !open {
+			it.ClosedAt = t0
+		}
+		return it
+	}
+	facClosedComment := thread("FC1", 10, "bob")
+	facClosedComment.Open, facClosedComment.ClosedAt = false, t0
+
+	if _, err := s.ApplyItems(ctx, facSrc, facProjs[0].ID, []provider.Item{
+		facBug("FB1", 1, true),
+		facBug("FB2", 2, true),
+		facBug("FB3", 3, false), // already [CLOSE]
+		facClosedComment,
+	}, "me"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyItems(ctx, ghSrc, ghProjs[0].ID, []provider.Item{item("GH1", 1, true, t0)}, "me"); err != nil {
+		t.Fatal(err)
+	}
+	nxBug := item("NX1", 1, true, t0)
+	nxBug.Kind = KindBug
+	if _, err := s.ApplyItems(ctx, nxSrc, nxProjs[0].ID, []provider.Item{nxBug}, "me"); err != nil {
+		t.Fatal(err)
+	}
+
+	fb1, fb2, fb3 := id(t, s, "FB1"), id(t, s, "FB2"), id(t, s, "FB3")
+	fc1, gh1, nx1 := id(t, s, "FC1"), id(t, s, "GH1"), id(t, s, "NX1")
+
+	// Mixed bulk resolve: only open Factorio bug changes; GitHub issue, Nexus bug,
+	// already-closed Factorio bug and [CLOSE] comment are rejected.
+	if n, err := s.SetResolved(ctx, []int64{fb1, fb3, fc1, gh1, nx1}, true); err != nil || n != 1 {
+		t.Fatalf("mixed resolve: %d %v", n, err)
+	}
+	// Owner reply on open Factorio bug does NOT auto-close it.
+	if _, err := s.AddComment(ctx, fb2, reply("own1", "me", h)); err != nil {
+		t.Fatal(err)
+	}
+	if got := states(t, s, IssueFilter{Platform: "factorio", Kinds: []string{KindBug}}); !equalMap(got, map[int]string{1: "closed+resolved", 2: "open", 3: "closed"}) {
+		t.Fatalf("after resolve: %v", got)
+	}
+
+	// Sync again with owner reply on resolved FB1 -> stays closed+resolved, no EventClosed.
+	evs, err := s.ApplyItems(ctx, facSrc, facProjs[0].ID, []provider.Item{
+		facBug("FB1", 1, true, reply("r-me", "me", h)),
+		facBug("FB2", 2, true, reply("own1", "me", h)),
+		facBug("FB3", 3, false),
+		facClosedComment,
+	}, "me")
+	if err != nil || len(evs) != 0 {
+		t.Fatalf("owner reply sync: %+v %v", evs, err)
+	}
+	if got := states(t, s, IssueFilter{Platform: "factorio", Kinds: []string{KindBug}}); !equalMap(got, map[int]string{1: "closed+resolved", 2: "open", 3: "closed"}) {
+		t.Fatalf("after owner reply sync: %v", got)
+	}
+
+	// New non-owner comment on resolved FB1 reopens it as unread.
+	evs, err = s.ApplyItems(ctx, facSrc, facProjs[0].ID, []provider.Item{
+		facBug("FB1", 1, true, reply("r-me", "me", h), reply("r-bob", "bob", h.Add(time.Minute))),
+	}, "me")
+	if err != nil || len(evs) != 1 || evs[0].Kind != EventNewComment {
+		t.Fatalf("non-owner reopen sync: %+v %v", evs, err)
+	}
+	if got := states(t, s, IssueFilter{Platform: "factorio", Kinds: []string{KindBug}}); got[1] != "open+unread" {
+		t.Fatalf("FB1 not reopened: %v", got)
+	}
+
+	// Resolve FB2 (where owner wrote last) and reopen via SetResolved(false) -> returns to open!
+	if n, err := s.SetResolved(ctx, []int64{fb2}, true); err != nil || n != 1 {
+		t.Fatalf("resolve FB2: %d %v", n, err)
+	}
+	if n, err := s.SetResolved(ctx, []int64{fb2}, false); err != nil || n != 1 {
+		t.Fatalf("reopen FB2: %d %v", n, err)
+	}
+	if got := states(t, s, IssueFilter{Platform: "factorio", Kinds: []string{KindBug}}); got[2] != "open" {
+		t.Fatalf("FB2 reopen state: %v", got)
+	}
+
+	// Existing open FB1 transitions to [CLOSE] on sync -> closed, unread cleared, EventClosed emitted.
+	// Also locally resolved FB2 transitions to [CLOSE] -> resolved cleared, Changes() increments.
+	if n, err := s.SetResolved(ctx, []int64{fb2}, true); err != nil || n != 1 {
+		t.Fatalf("re-resolve FB2: %d %v", n, err)
+	}
+	c0 := s.Changes()
+	evs, err = s.ApplyItems(ctx, facSrc, facProjs[0].ID, []provider.Item{
+		facBug("FB1", 1, false, reply("r-me", "me", h), reply("r-bob", "bob", h.Add(time.Minute))),
+		facBug("FB2", 2, false, reply("own1", "me", h)),
+	}, "me")
+	if err != nil || len(evs) != 1 || evs[0].Kind != EventClosed || evs[0].ItemID != fb1 {
+		t.Fatalf("[CLOSE] transition events: %+v %v", evs, err)
+	}
+	if s.Changes()-c0 != 2 { // both FB1 (open->closed) and FB2 (resolved->[CLOSE]) count as changes
+		t.Fatalf("changes delta = %d, want 2", s.Changes()-c0)
+	}
+	if got := states(t, s, IssueFilter{Platform: "factorio", Kinds: []string{KindBug}}); !equalMap(got, map[int]string{1: "closed", 2: "closed", 3: "closed"}) {
+		t.Fatalf("after [CLOSE]: %v", got)
+	}
+	// [CLOSE]d comment FC1 cannot be reopened locally.
+	if n, err := s.SetResolved(ctx, []int64{fc1}, false); err != nil || n != 0 {
+		t.Fatalf("reopen [CLOSE] comment: %d %v", n, err)
+	}
+}
+
 func id(t *testing.T, s *Store, ext string) int64 {
 	t.Helper()
 	var n int64

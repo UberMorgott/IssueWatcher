@@ -267,6 +267,7 @@ const en = {
       unread: 'Marked as unread: {n}',
       resolve: 'Marked as resolved: {n}',
       reopen: 'Waiting for a reply again: {n}',
+      reopenIssue: 'Reopened: {n}',
     },
   },
   comments: {
@@ -301,6 +302,8 @@ const en = {
     replied: 'replied {time}',
     open: 'Open',
     closed: 'Closed',
+    reopen: 'Reopen',
+    reopenedToast: 'Reopened | Reopened: {n}',
     openOnGithub: 'Open on GitHub',
     opened: 'opened {time}',
     commented: 'commented {time}',

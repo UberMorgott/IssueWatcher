@@ -268,6 +268,7 @@ const ru: Messages = {
       unread: 'Отмечено непрочитанными: {n}',
       resolve: 'Отмечено решёнными: {n}',
       reopen: 'Снова ждут ответа: {n}',
+      reopenIssue: 'Открыто снова: {n}',
     },
   },
   comments: {
@@ -302,6 +303,8 @@ const ru: Messages = {
     replied: 'ответ {time}',
     open: 'Открыт',
     closed: 'Закрыт',
+    reopen: 'Открыть снова',
+    reopenedToast: 'Открыто снова | Открыто снова: {n} | Открыто снова: {n}',
     openOnGithub: 'Открыть на GitHub',
     opened: 'открыт {time}',
     commented: 'комментарий {time}',

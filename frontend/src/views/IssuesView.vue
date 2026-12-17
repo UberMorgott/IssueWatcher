@@ -16,7 +16,7 @@ import { rowHeight } from '../lib/appearance'
 import { api } from '../api/client'
 import type { Issue, IssueQuery, IssueRowData as Row, ItemKind } from '../api/types'
 import PlatformIcon from '../components/PlatformIcon.vue'
-import { isModPlatform, PLATFORMS, platformName } from '../lib/platforms'
+import { canLocalResolve, isModPlatform, PLATFORMS, platformName } from '../lib/platforms'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '../stores/app'
 import { typing } from '../lib/shortcuts'
@@ -186,7 +186,10 @@ async function refreshLive() {
   refreshing = true
   try {
     const changes = app.lastChanges
+    const prevTotal = list.total.value
     let added = 0
+    let netAdded = 0
+    let removed = 0
     let removedAbove = 0
     if (list.head.value) {
       const r = await api.issues({ ...query(), after: list.head.value, limit: 200 })
@@ -202,6 +205,7 @@ async function refreshLive() {
             if (i < firstVisible) removedAbove++
           } else kept.push(it)
         })
+        netAdded = r.data.items.length - (items.value.length - kept.length)
         items.value = [...r.data.items, ...kept]
         list.head.value = r.data.headCursor
         added = r.data.items.length
@@ -221,12 +225,18 @@ async function refreshLive() {
       const next: Issue[] = []
       items.value.forEach((it, idx) => {
         if (gone.has(it.id)) {
+          removed++
           if (idx < firstVisible + added) removedAbove++
           return
         }
         next.push(fresh.get(it.id) ?? it)
       })
       items.value = next
+    }
+    // An older item entered the filter without moving updated_at past head (e.g. [CLOSE] removed or reopened): reload.
+    if (list.total.value !== null && (list.done.value ? items.value.length !== list.total.value : prevTotal !== null && list.total.value > prevTotal + netAdded - removed)) {
+      reload()
+      return
     }
     const byId = new Map(items.value.map((it) => [it.id, it]))
     selected.value = selected.value.filter((s) => byId.has(s.id)).map((s) => byId.get(s.id) as Issue)
@@ -345,9 +355,11 @@ function open(it: Row) {
 
 // --- bulk actions: one request each; the toast counts the rows that really changed.
 const busy = ref(false)
+const resolvable = computed(() => selected.value.filter(canLocalResolve))
+const allResolved = computed(() => resolvable.value.length > 0 && resolvable.value.every((s) => s.resolved))
 async function bulk(action: 'read' | 'unread' | 'resolve' | 'reopen') {
   // Every selected row, not only the matching ones: a row's flags can lag the server, and a no-op is harmless.
-  const ids = selected.value.map((i) => i.id)
+  const ids = (action === 'resolve' || action === 'reopen' ? resolvable.value : selected.value).map((i) => i.id)
   if (!ids.length || busy.value) return
   busy.value = true
   const r = action === 'read' || action === 'unread' ? await api.setRead(ids, action === 'unread') : await api.setResolved(ids, action === 'resolve')
@@ -362,11 +374,11 @@ async function bulk(action: 'read' | 'unread' | 'resolve' | 'reopen') {
     const unread = action === 'unread'
     items.value = items.value.map((it) => (sel.has(it.id) && it.unread !== unread && (!unread || it.state === 'open') ? { ...it, unread } : it))
   }
-  toast.add({ severity: 'success', summary: t('issues.bulkDone.' + action, { n: r.data.changed }), life: 3000 })
+  const doneKey = action === 'reopen' && !isComments.value ? 'reopenIssue' : action
+  toast.add({ severity: 'success', summary: t('issues.bulkDone.' + doneKey, { n: r.data.changed }), life: 3000 })
   selected.value = []
   app.invalidate() // several rows changed: re-check every loaded row
 }
-const allResolved = computed(() => selected.value.length > 0 && selected.value.every((s) => s.resolved))
 
 const dispatchOpen = ref(false)
 
@@ -725,8 +737,8 @@ onBeforeUnmount(() => {
             @click="dispatchOpen = true"
           />
           <Button
-            v-if="isComments"
-            :label="allResolved ? t('comments.reopen') : t('comments.resolve')"
+            v-if="resolvable.length > 0"
+            :label="allResolved ? (isComments ? t('comments.reopen') : t('item.reopen')) : t('comments.resolve')"
             :icon="allResolved ? 'pi pi-undo' : 'pi pi-check'"
             severity="secondary"
             :disabled="busy"
