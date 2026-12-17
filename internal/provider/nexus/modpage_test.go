@@ -253,3 +253,29 @@ func TestModPageRefusals(t *testing.T) {
 		t.Fatalf("posts = %d, want the one refused save", n)
 	}
 }
+
+func TestModPageAndSave401RejectSession(t *testing.T) {
+	p, es, _ := newEditorNative(t, editableSettings, saveOK)
+	es.extra = func(req browser.Request) (browser.Response, bool) {
+		if strings.HasPrefix(req.URL, "https://www.nexusmods.com/api/flamework/mods/settings?") {
+			return browser.Response{Status: 401, Body: "unauthorized"}, true
+		}
+		return browser.Response{}, false
+	}
+	if _, err := p.ModPage(context.Background(), project202); !errors.Is(err, provider.ErrRelogin) {
+		t.Fatalf("settings 401: %v", err)
+	}
+	if st, err := p.LoginStatus(context.Background()); err != nil || st.LoggedIn {
+		t.Fatalf("after settings 401: status = %+v, %v (want signed out)", st, err)
+	}
+
+	p, _, _ = newEditorNative(t, editableSettings, func(browser.Request) browser.Response {
+		return browser.Response{Status: 419, Body: "expired"}
+	})
+	if _, err := p.SaveModPage(context.Background(), project202, provider.ModPageEdit{Version: new("0.3.0")}); !errors.Is(err, provider.ErrRelogin) {
+		t.Fatalf("save 419: %v", err)
+	}
+	if st, err := p.LoginStatus(context.Background()); err != nil || st.LoggedIn {
+		t.Fatalf("after save 419: status = %+v, %v (want signed out)", st, err)
+	}
+}

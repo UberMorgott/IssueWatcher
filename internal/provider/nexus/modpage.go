@@ -294,6 +294,9 @@ func (n *native) flameworkGet(ctx context.Context, what, u, modPage string, out 
 	}
 	if r.Status != http.StatusOK {
 		if r.Status == http.StatusUnauthorized || r.Status == 419 {
+			if n.opts.Session != nil {
+				n.opts.Session.Reject()
+			}
 			return fmt.Errorf("%w: nexus: %s HTTP %d", provider.ErrRelogin, what, r.Status)
 		}
 		return fmt.Errorf("nexus: %s: HTTP %d: %s", what, r.Status, snippet([]byte(r.Body)))

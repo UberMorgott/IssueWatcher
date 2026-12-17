@@ -459,6 +459,9 @@ func (n *native) replyBug(ctx context.Context, issue int, text string) (postResu
 
 func (n *native) refusal(r browser.Response) error {
 	if r.Status == http.StatusUnauthorized || r.Status == 419 {
+		if n.opts.Session != nil {
+			n.opts.Session.Reject()
+		}
 		return fmt.Errorf("%w: nexus: HTTP %d", provider.ErrRelogin, r.Status)
 	}
 	return fmt.Errorf("nexus: refused: HTTP %d: %s", r.Status, snippet([]byte(r.Body)))

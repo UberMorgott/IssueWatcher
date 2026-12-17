@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -75,8 +77,9 @@ type Manager struct {
 	mu             sync.Mutex
 	epoch          uint64 // bumped by Cancel: an older attempt stores nothing
 	waiting        bool
-	signedOut      bool // explicit logout blocks background restore until the next Login
-	rejected       bool // the site refused the stored session before its local expiry
+	signedOut      bool   // explicit logout blocks background restore until the next Login
+	rejected       bool   // the site refused the stored session before its local expiry
+	rejectedToken  string // session token that was refused; never silently re-captured
 	onWindowSignIn func()
 	cancel         context.CancelFunc
 	detail         string // why the last window sign-in ended without a session
@@ -148,6 +151,42 @@ func (m *Manager) SignedIn() bool {
 		return !m.jar.Empty()
 	}
 	return m.jar.Live(m.spec.SessionCookie)
+}
+
+// Reject marks the current stored session refused by the site (e.g. HTTP 401/419)
+// so Status reports signed out at once and Restore/Login will not silently
+// re-capture the exact same rejected cookie from the browser profile.
+func (m *Manager) Reject() {
+	tok := m.sessionToken(m.jar)
+	m.mu.Lock()
+	m.rejected = true
+	m.rejectedToken = tok
+	m.mu.Unlock()
+}
+
+func (m *Manager) sessionToken(j *websession.Jar) string {
+	if m.spec.SessionCookie != "" {
+		return j.Value(m.spec.SessionCookie)
+	}
+	cks := j.Cookies()
+	if len(cks) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(cks))
+	for _, c := range cks {
+		if c.Value != "" {
+			parts = append(parts, c.Name+"="+c.Value)
+		}
+	}
+	slices.Sort(parts)
+	return strings.Join(parts, "\x00")
+}
+
+func (m *Manager) isRejectedToken(cand *websession.Jar) bool {
+	m.mu.Lock()
+	rej, tok := m.rejected, m.rejectedToken
+	m.mu.Unlock()
+	return rej && tok != "" && m.sessionToken(cand) == tok
 }
 
 // Why a sign-in ended without a session (provider.Login.Detail); the
@@ -231,9 +270,7 @@ func (m *Manager) login(ctx context.Context, epoch uint64, interactive bool) (pr
 		case !errors.Is(err, provider.ErrNotSignedIn):
 			return provider.Login{}, err
 		default:
-			m.mu.Lock()
-			m.rejected = true
-			m.mu.Unlock()
+			m.Reject()
 		}
 	}
 	if m.br == nil {
@@ -297,6 +334,7 @@ func (m *Manager) store(epoch uint64, f func() error) (bool, error) {
 	err := f()
 	if err == nil {
 		m.rejected = false
+		m.rejectedToken = ""
 	}
 	return true, err
 }
@@ -317,6 +355,9 @@ func (m *Manager) capture(ctx context.Context, source string, epoch uint64) (str
 	}
 	cand := websession.Memory(websession.FromBrowser(cks), m.br.UserAgent())
 	if m.spec.SessionCookie != "" && !cand.Live(m.spec.SessionCookie) {
+		return "", false, nil
+	}
+	if m.isRejectedToken(cand) {
 		return "", false, nil
 	}
 	acc, err := m.spec.Probe(ctx, cand)
@@ -411,6 +452,8 @@ func (m *Manager) Cancel() {
 func (m *Manager) Logout(ctx context.Context) error {
 	m.mu.Lock()
 	m.signedOut = true
+	m.rejected = false
+	m.rejectedToken = ""
 	m.mu.Unlock()
 	m.Cancel()
 	if err := m.jar.Clear(); err != nil {

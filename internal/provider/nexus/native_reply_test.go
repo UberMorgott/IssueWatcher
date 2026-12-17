@@ -250,3 +250,26 @@ func TestNativeReplyReadBackOnlyFreshReply(t *testing.T) {
 		t.Fatalf("err = %v, posts %d", err, len(rs.posts))
 	}
 }
+
+func TestNativeReply401RejectsSessionButMissingTokenDoesNot(t *testing.T) {
+	p, _ := newReplyNative(t, func(browser.Request, func()) (browser.Response, error) {
+		return browser.Response{Status: 401, Body: "Unauthorized"}, nil
+	})
+	if _, err := p.Reply(context.Background(), "comment:windrose/147/500", "hello"); !errors.Is(err, provider.ErrRelogin) {
+		t.Fatalf("401 err = %v", err)
+	}
+	if st, err := p.LoginStatus(context.Background()); err != nil || st.LoggedIn {
+		t.Fatalf("after 401: status = %+v, %v (want signed out)", st, err)
+	}
+
+	p, rs := newReplyNative(t, func(_ browser.Request, save func()) (browser.Response, error) { return ok1(save) })
+	rs.fakeSite.mu.Lock()
+	rs.fakeSite.comments[1] = strings.ReplaceAll(rs.fakeSite.comments[1], `data-csrf-token="tok123"`, "")
+	rs.fakeSite.mu.Unlock()
+	if _, err := p.Reply(context.Background(), "comment:windrose/147/500", "hello"); !errors.Is(err, provider.ErrRelogin) {
+		t.Fatalf("no token err = %v", err)
+	}
+	if st, err := p.LoginStatus(context.Background()); err != nil || !st.LoggedIn {
+		t.Fatalf("missing form token must not reject session: status = %+v, %v", st, err)
+	}
+}

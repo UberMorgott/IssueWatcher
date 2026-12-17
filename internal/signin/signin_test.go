@@ -359,3 +359,34 @@ func TestSharedBrowserOneWindow(t *testing.T) {
 	}
 	b.Cancel()
 }
+
+// A 401/419 from one endpoint (e.g. Nexus www /api/flamework) marks the session
+// rejected immediately and prevents Restore or Login from silently re-capturing
+// the exact same cookie even if Probe (api-router) still accepts it.
+func TestRejectBlocksReCaptureUntilNewSession(t *testing.T) {
+	m, fb := newManager(t)
+	m.spec.SessionCookie = "sid"
+	fb.signIn("good")
+	if l, err := m.Login(t.Context()); err != nil || !l.LoggedIn {
+		t.Fatalf("initial login = %+v, %v", l, err)
+	}
+	m.Reject()
+	if m.SignedIn() || m.Status().LoggedIn {
+		t.Fatalf("after Reject: signedIn=%v status=%+v", m.SignedIn(), m.Status())
+	}
+	if err := m.Restore(t.Context()); err != nil || m.SignedIn() || m.Status().LoggedIn || fb.count(&fb.opened) != 0 {
+		t.Fatalf("restore re-accepted rejected cookie: signedIn=%v status=%+v opened=%d err=%v", m.SignedIn(), m.Status(), fb.count(&fb.opened), err)
+	}
+	l, err := m.Login(t.Context())
+	if err != nil || !l.Window || !l.InProgress || fb.count(&fb.opened) != 1 {
+		t.Fatalf("login after reject = %+v, %v, opened=%d (want sign-in window)", l, err, fb.count(&fb.opened))
+	}
+	time.Sleep(25 * time.Millisecond)
+	if !m.Status().InProgress {
+		t.Fatalf("window auto-closed on the same rejected cookie: %+v", m.Status())
+	}
+	fb.signIn("fresh")
+	if l = waitDone(t, m); !l.LoggedIn || m.Jar().Value("sid") != "fresh" {
+		t.Fatalf("fresh session after window sign-in = %+v, sid=%q", l, m.Jar().Value("sid"))
+	}
+}
