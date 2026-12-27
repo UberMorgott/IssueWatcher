@@ -520,7 +520,7 @@ func (s *Store) RecoverJobs(ctx context.Context) ([]Job, error) {
 // push) whose issue is closed on the platform now but not marked so yet.
 func (s *Store) ClosedDirectFixes(ctx context.Context) ([]Job, error) {
 	rows, err := s.rd.QueryContext(ctx, "SELECT "+jobColumns+jobFrom+` WHERE j.state IN ('needs_review', 'done') AND j.flow = 'fix'
-		AND i.status = 'closed' AND json_valid(j.result) AND json_extract(j.result, '$.mode') = 'direct'
+		AND i.status = 'closed' AND i.resolved = 0 AND json_valid(j.result) AND json_extract(j.result, '$.mode') = 'direct'
 		AND coalesce(json_extract(j.result, '$.local.closed'), 0) = 0 ORDER BY j.id`)
 	if err != nil {
 		return nil, fmt.Errorf("store: closed direct fixes: %w", err)

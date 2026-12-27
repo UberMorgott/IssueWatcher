@@ -50,7 +50,7 @@ const groupRows = `p.active = 1 AND p.id NOT IN (SELECT pid FROM m WHERE gid <> 
 const groupedRepos = `SELECT p.id, p.name, p.url, s.platform, s.platform || ':' || p.external_id AS key, p.local_path,
 	(SELECT min(x.synced_at) FROM m g JOIN projects x ON x.id = g.pid WHERE g.gid = p.id) AS synced_at, ` + linkColsAs + `,
 	count(i.id) FILTER (WHERE i.status = 'open') AS open,
-	count(i.id) FILTER (WHERE i.status = 'closed') AS closed,
+	count(i.id) FILTER (WHERE i.status = 'closed' AND i.kind <> 'comment') AS closed,
 	count(i.id) FILTER (WHERE i.unread = 1) AS unread,
 	count(i.id) FILTER (WHERE i.unread = 1 AND i.kind = 'comment') AS unread_comments,
 	count(i.id) FILTER (WHERE i.status = 'open' AND i.kind = 'comment') AS open_comments
@@ -94,7 +94,7 @@ func (s *Store) fillIntegrations(ctx context.Context, rows []Repo) error {
 	}
 	q, err := s.rd.QueryContext(ctx, groupMembersWith+`SELECT m.gid, x.id, x.name, x.url, s.platform, x.synced_at,
 		count(i.id) FILTER (WHERE i.status = 'open'),
-		count(i.id) FILTER (WHERE i.status = 'closed'),
+		count(i.id) FILTER (WHERE i.status = 'closed' AND i.kind <> 'comment'),
 		count(i.id) FILTER (WHERE i.unread = 1),
 		count(i.id) FILTER (WHERE i.unread = 1 AND i.kind = 'comment'),
 		count(i.id) FILTER (WHERE i.status = 'open' AND i.kind = 'comment')

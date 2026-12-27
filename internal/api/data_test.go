@@ -112,7 +112,7 @@ func TestReposIssuesAndDetail(t *testing.T) {
 		t.Fatal("still unread")
 	}
 
-	// Bulk: unread again, read (only the rows that changed count), resolve (comment threads only).
+	// Bulk: unread again, read (only the rows that changed count), resolve open issue + ignore platform-closed issue, then reopen.
 	var res struct{ Changed int }
 	if code := e.call(t, http.MethodPost, "/api/items/read", `{"ids":[`+id+`],"unread":true}`, &res); code != http.StatusOK || res.Changed != 1 {
 		t.Fatalf("bulk unread: %d %+v", code, res)
@@ -122,8 +122,21 @@ func TestReposIssuesAndDetail(t *testing.T) {
 		t.Fatalf("bulk read: %d %+v", code, res)
 	}
 	<-e.unread
-	if code := e.call(t, http.MethodPost, "/api/items/resolve", `{"ids":[`+id+`],"resolved":true}`, &res); code != http.StatusOK || res.Changed != 0 {
-		t.Fatalf("resolve an issue: %d %+v", code, res)
+	e.call(t, http.MethodGet, "/api/items?q=%232", "", &page)
+	closedID := strconv.FormatInt(page.Items[0].ID, 10)
+	if code := e.call(t, http.MethodPost, "/api/items/resolve", `{"ids":[`+id+`,`+closedID+`],"resolved":true}`, &res); code != http.StatusOK || res.Changed != 1 {
+		t.Fatalf("resolve open+closed issue: %d %+v", code, res)
+	}
+	<-e.unread
+	if code := e.call(t, http.MethodGet, "/api/items?state=resolved", "", &page); code != http.StatusOK || len(page.Items) != 1 || page.Items[0].Number != 1 || page.Counts == nil || page.Counts.Resolved != 1 || page.Counts.Open != 0 {
+		t.Fatalf("state=resolved after resolve: %d %+v %+v", code, page.Items, page.Counts)
+	}
+	if code := e.call(t, http.MethodPost, "/api/items/resolve", `{"ids":[`+id+`,`+closedID+`],"resolved":false}`, &res); code != http.StatusOK || res.Changed != 1 {
+		t.Fatalf("reopen resolved+closed issue: %d %+v", code, res)
+	}
+	<-e.unread
+	if code := e.call(t, http.MethodGet, "/api/items?state=open", "", &page); code != http.StatusOK || len(page.Items) != 1 || page.Items[0].Number != 1 || page.Counts == nil || page.Counts.Resolved != 0 || page.Counts.Open != 1 {
+		t.Fatalf("state=open after reopen: %d %+v %+v", code, page.Items, page.Counts)
 	}
 	for _, bad := range []string{`{}`, `{"ids":[]}`, `{"ids":[1],"unread":"x"}`, `nope`} {
 		if code := e.call(t, http.MethodPost, "/api/items/read", bad, nil); code != http.StatusBadRequest {

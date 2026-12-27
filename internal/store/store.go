@@ -459,7 +459,7 @@ func applyItem(ctx context.Context, tx *sql.Tx, sourceID, projectID int64, pr pr
 		if hidden || answered || resolved {
 			status = "closed"
 		}
-	case kind == KindBug && platform == "factorio" && it.Open && st != nil && st.resolved:
+	case it.Open && st != nil && st.resolved:
 		_, _, resolved = threadState(it, st, self)
 		if resolved {
 			status = "closed"
@@ -514,7 +514,7 @@ func applyItem(ctx context.Context, tx *sql.Tx, sourceID, projectID int64, pr pr
 		}
 		events = append(events, e)
 	}
-	if !baseline && existed && oldStatus == "open" && status == "closed" && kind != KindComment { // an answered thread is not closed on the platform
+	if !baseline && existed && (oldStatus == "open" || st.resolved) && !it.Open && kind != KindComment { // an answered thread is not closed on the platform
 		e := base
 		e.Kind = EventClosed
 		events = append(events, e)
@@ -677,11 +677,10 @@ func (s *Store) SetRead(ctx context.Context, ids []int64, read bool) (int, error
 const answeredSQL = `coalesce((SELECT c.author FROM comments c WHERE c.item_id = items.id ORDER BY c.created_at DESC, c.id DESC LIMIT 1), items.author)
 	= (SELECT nullif(account, '') FROM sources WHERE id = items.source_id)`
 
-// SetResolved sets the local «Решено» flag of comment threads and Factorio bug
-// reports (platforms with native open/close are left alone) and returns how
-// many changed. Resolved items are closed and read; reopening a comment thread
-// makes it wait again unless closed or answered last, while reopening a
-// Factorio bug returns it to open.
+// SetResolved sets the local «Решено» flag of any item not closed on its
+// platform (closed_at = '') and returns how many changed. Resolved items are
+// closed and read; reopening a comment thread makes it wait again unless
+// hidden or answered last, while reopening any other item returns it to open.
 func (s *Store) SetResolved(ctx context.Context, ids []int64, resolved bool) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
@@ -691,17 +690,15 @@ func (s *Store) SetResolved(ctx context.Context, ids []int64, resolved bool) (in
 		return 0, err
 	}
 	q := `UPDATE items SET resolved = 1, status = 'closed', unread = 0
-		WHERE resolved = 0 AND id IN (SELECT value FROM json_each(?))
-			AND ((kind = 'comment' AND closed_at = '')
-				OR (kind = 'bug' AND status = 'open' AND source_id IN (SELECT id FROM sources WHERE platform = 'factorio')))`
+		WHERE resolved = 0 AND hidden = 0 AND closed_at = ''
+			AND (kind = 'comment' OR status = 'open')
+			AND id IN (SELECT value FROM json_each(?))`
 	if !resolved {
 		q = `UPDATE items SET resolved = 0, status = CASE
-				WHEN kind = 'comment' AND (hidden = 1 OR closed_at <> '' OR ` + answeredSQL + `) THEN 'closed'
+				WHEN kind = 'comment' AND (hidden = 1 OR ` + answeredSQL + `) THEN 'closed'
 				ELSE 'open'
 			END
-			WHERE resolved = 1 AND id IN (SELECT value FROM json_each(?))
-				AND (kind = 'comment'
-					OR (kind = 'bug' AND source_id IN (SELECT id FROM sources WHERE platform = 'factorio')))`
+			WHERE resolved = 1 AND closed_at = '' AND id IN (SELECT value FROM json_each(?))`
 	}
 	res, err := s.db.ExecContext(ctx, q, string(b))
 	if err != nil {
@@ -711,10 +708,11 @@ func (s *Store) SetResolved(ctx context.Context, ids []int64, resolved bool) (in
 	return int(n), nil
 }
 
-// OpenIssueNumbers lists the numbers of project's open issues.
+// OpenIssueNumbers lists the numbers of project's open issues (including
+// locally resolved ones so CloseGone still tracks upstream closes/transfers).
 func (s *Store) OpenIssueNumbers(ctx context.Context, projectID int64) ([]int, error) {
 	rows, err := s.rd.QueryContext(ctx, `SELECT number FROM items
-		WHERE project_id = ? AND kind = 'issue' AND status = 'open' ORDER BY number`, projectID)
+		WHERE project_id = ? AND kind = 'issue' AND (status = 'open' OR resolved = 1) ORDER BY number`, projectID)
 	if err != nil {
 		return nil, fmt.Errorf("store: open issues: %w", err)
 	}
@@ -730,9 +728,9 @@ func (s *Store) OpenIssueNumbers(ctx context.Context, projectID int64) ([]int, e
 	return out, rows.Err()
 }
 
-// CloseGone closes project's open issues numbers that left the platform
-// project (transferred or deleted): raw status "gone", read. The rows stay,
-// so jobs and history that reference them keep working.
+// CloseGone closes project's open (or locally resolved) issues that left the
+// platform project (transferred or deleted): raw status "gone", read. The rows
+// stay, so jobs and history that reference them keep working.
 func (s *Store) CloseGone(ctx context.Context, projectID int64, numbers []int, at time.Time) (int, error) {
 	if len(numbers) == 0 {
 		return 0, nil
@@ -741,8 +739,8 @@ func (s *Store) CloseGone(ctx context.Context, projectID int64, numbers []int, a
 	if err != nil {
 		return 0, err
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE items SET status = 'closed', raw_status = 'gone', closed_at = ?, unread = 0
-		WHERE project_id = ? AND kind = 'issue' AND status = 'open' AND number IN (SELECT value FROM json_each(?))`,
+	res, err := s.db.ExecContext(ctx, `UPDATE items SET status = 'closed', resolved = 0, raw_status = 'gone', closed_at = ?, unread = 0
+		WHERE project_id = ? AND kind = 'issue' AND (status = 'open' OR resolved = 1) AND number IN (SELECT value FROM json_each(?))`,
 		ts(at), projectID, string(b))
 	if err != nil {
 		return 0, fmt.Errorf("store: close gone: %w", err)

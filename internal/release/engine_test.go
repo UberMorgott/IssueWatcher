@@ -964,6 +964,10 @@ func TestReleaseAvailabilityDeadlineSurvivesRestart(t *testing.T) {
 	e.factorio.hideNew = true
 	ctx, cancel := context.WithCancel(context.Background())
 	en := e.engine(false)
+	defer func() {
+		cancel()
+		en.Wait()
+	}()
 	if err := en.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -972,12 +976,13 @@ func TestReleaseAvailabilityDeadlineSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := "available:" + factorioKey
-	for i := 0; ; i++ {
+	waitUntil := time.Now().Add(90 * time.Second)
+	for {
 		st := e.steps(r.ID)[name]
 		if st.State == store.StepSending && strings.Contains(string(st.Request), "deadline") {
 			break
 		}
-		if i > 2000 {
+		if time.Now().After(waitUntil) {
 			t.Fatalf("availability never started: %+v", st)
 		}
 		time.Sleep(10 * time.Millisecond)

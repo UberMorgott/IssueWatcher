@@ -40,7 +40,7 @@ func TestProjectGroups(t *testing.T) {
 	}
 	app, mod1 := code[0].ID, mods[0].ID
 	apply(gh, app, item("i1", 1, true, t0), item("i2", 2, false, t0))
-	apply(nx, mod1, kind(item("bug:5", 5, true, t0), KindBug), kind(item("comment:6", 1, true, t0), KindComment))
+	apply(nx, mod1, kind(item("bug:5", 5, true, t0), KindBug), kind(item("comment:6", 1, true, t0), KindComment), kind(item("comment:9", 9, false, t0), KindComment))
 	apply(nx, mods[1].ID, kind(item("comment:7", 7, true, t0), KindComment))
 	if err := s.SetProjectLinks(ctx, app, []int64{mod1}); err != nil {
 		t.Fatal(err)
@@ -69,7 +69,7 @@ func TestProjectGroups(t *testing.T) {
 	}
 	own, m := row.Integrations[0], row.Integrations[1]
 	if own.ID != app || own.Platform != "github" || own.Open != 2 || own.Closed != 1 || own.Unread != 1 ||
-		m.ID != mod1 || m.Platform != "nexus" || m.Open != 3 || m.Unread != 1 {
+		m.ID != mod1 || m.Platform != "nexus" || m.Open != 3 || m.Closed != 0 || m.Unread != 1 {
 		t.Fatalf("integrations: %+v", row.Integrations)
 	}
 	if lone := g.Items[0].Integrations; len(lone) != 1 || lone[0].ID != mods[1].ID {
@@ -87,7 +87,7 @@ func TestProjectGroups(t *testing.T) {
 	for _, tc := range []struct {
 		f    IssueFilter
 		want int
-	}{{IssueFilter{RepoID: app}, 6}, {IssueFilter{RepoID: app, Platform: "nexus"}, 3}, {IssueFilter{RepoID: app, Platform: "github"}, 3}, {IssueFilter{RepoID: mod1}, 3}} {
+	}{{IssueFilter{RepoID: app}, 7}, {IssueFilter{RepoID: app, Platform: "nexus"}, 4}, {IssueFilter{RepoID: app, Platform: "github"}, 3}, {IssueFilter{RepoID: mod1}, 4}} {
 		c, err := s.Issues(ctx, tc.f)
 		if err != nil || len(c.Items) != tc.want {
 			t.Errorf("issues %+v: %d %v, want %d", tc.f, len(c.Items), err, tc.want)

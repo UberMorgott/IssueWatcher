@@ -290,7 +290,7 @@ type IssueCounts struct {
 	Open     int `json:"open"`
 	Closed   int `json:"closed"`
 	Unread   int `json:"unread"`
-	Resolved int `json:"resolved"` // comment threads marked «Решено» (part of closed)
+	Resolved int `json:"resolved"` // items marked locally «Решено» (part of closed)
 }
 
 // MaxIDs bounds IssueFilter.IDs.
