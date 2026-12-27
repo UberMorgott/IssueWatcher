@@ -359,64 +359,108 @@ function activityPath(event: string, kind?: string) {
       <PlatformTiles v-if="app.platforms.some((p) => p.id !== 'github' && p.enabled) || app.repos.some((r) => r.platform !== 'github')" />
 
       <div class="grid">
-        <section class="panel chart-panel">
-          <div class="panel-head">
-            <span class="panel-title">{{ t('overview.chartTitle') }}</span>
-            <Select
-              v-model="chartRepo"
-              :options="repoOptions"
-              option-label="label"
-              option-value="value"
-              size="small"
-              class="repo-select"
-              filter
-              :aria-label="t('overview.project')"
-            >
-              <template #value>
-                <span class="opt"><PlatformIcon
-                  v-if="selectedChartRepo?.platform"
-                  :platform="selectedChartRepo.platform"
-                  :size="14"
-                />{{ selectedChartRepo?.label ?? t('overview.allProjects') }}</span>
-              </template>
-              <template #option="{ option }">
-                <span class="opt"><PlatformIcon
-                  v-if="option.platform"
-                  :platform="option.platform"
-                  :size="14"
-                />{{ option.label }}</span>
-              </template>
-            </Select>
-          </div>
-          <div class="panel-body">
-            <EmptyState
-              v-if="chartState === 'unavailable' || chartState === 'error'"
-              icon="pi pi-chart-bar"
-              :title="chartState === 'unavailable' ? t('overview.statsUnavailable') : t('overview.statsError')"
-              :text="chartState === 'unavailable' ? t('overview.statsHint') : t('overview.statsErrorText')"
-              compact
-            >
-              <Button
-                :label="t('common.retry')"
-                icon="pi pi-refresh"
+        <div class="main-col">
+          <section class="panel chart-panel">
+            <div class="panel-head">
+              <span class="panel-title">{{ t('overview.chartTitle') }}</span>
+              <Select
+                v-model="chartRepo"
+                :options="repoOptions"
+                option-label="label"
+                option-value="value"
                 size="small"
-                severity="secondary"
-                :loading="statsRetrying"
-                @click="retryStats"
+                class="repo-select"
+                filter
+                :aria-label="t('overview.project')"
+              >
+                <template #value>
+                  <span class="opt"><PlatformIcon
+                    v-if="selectedChartRepo?.platform"
+                    :platform="selectedChartRepo.platform"
+                    :size="14"
+                  />{{ selectedChartRepo?.label ?? t('overview.allProjects') }}</span>
+                </template>
+                <template #option="{ option }">
+                  <span class="opt"><PlatformIcon
+                    v-if="option.platform"
+                    :platform="option.platform"
+                    :size="14"
+                  />{{ option.label }}</span>
+                </template>
+              </Select>
+            </div>
+            <div class="panel-body">
+              <EmptyState
+                v-if="chartState === 'unavailable' || chartState === 'error'"
+                icon="pi pi-chart-bar"
+                :title="chartState === 'unavailable' ? t('overview.statsUnavailable') : t('overview.statsError')"
+                :text="chartState === 'unavailable' ? t('overview.statsHint') : t('overview.statsErrorText')"
+                compact
+              >
+                <Button
+                  :label="t('common.retry')"
+                  icon="pi pi-refresh"
+                  size="small"
+                  severity="secondary"
+                  :loading="statsRetrying"
+                  @click="retryStats"
+                />
+              </EmptyState>
+              <Skeleton
+                v-else-if="chartState === 'loading'"
+                height="300px"
               />
-            </EmptyState>
-            <Skeleton
-              v-else-if="chartState === 'loading'"
-              height="300px"
-            />
-            <EChart
-              v-else
-              :option="weeklyOption"
-              height="300px"
-              :label="t('overview.chartLabel')"
-            />
-          </div>
-        </section>
+              <EChart
+                v-else
+                :option="weeklyOption"
+                height="300px"
+                :label="t('overview.chartLabel')"
+              />
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <span class="panel-title">{{ t('overview.topProjects') }}</span>
+              <RouterLink
+                to="/projects"
+                class="more"
+              >
+                {{ t('overview.allProjectsLink') }}
+              </RouterLink>
+            </div>
+            <div class="panel-body">
+              <EmptyState
+                v-if="app.reposLoaded && !app.repos.length"
+                icon="pi pi-folder"
+                :title="t('overview.noProjects')"
+                :text="t('overview.noProjectsText')"
+                compact
+              >
+                <Button
+                  :label="t('common.syncNow')"
+                  icon="pi pi-sync"
+                  size="small"
+                  :loading="app.syncing"
+                  @click="app.syncNow()"
+                />
+              </EmptyState>
+              <EmptyState
+                v-else-if="app.reposLoaded && !topRepos.length"
+                icon="pi pi-check"
+                :title="t('issues.noOpen')"
+                :text="t('issues.nothingOpen')"
+                compact
+              />
+              <EChart
+                v-else-if="topRepos.length"
+                :option="reposOption"
+                :height="Math.max(120, topRepos.length * 34) + 'px'"
+                :label="t('overview.perProjectLabel')"
+              />
+            </div>
+          </section>
+        </div>
 
         <div class="side">
           <section class="panel">
@@ -549,48 +593,6 @@ function activityPath(event: string, kind?: string) {
           </section>
         </div>
       </div>
-
-      <section class="panel">
-        <div class="panel-head">
-          <span class="panel-title">{{ t('overview.topProjects') }}</span>
-          <RouterLink
-            to="/projects"
-            class="more"
-          >
-            {{ t('overview.allProjectsLink') }}
-          </RouterLink>
-        </div>
-        <div class="panel-body">
-          <EmptyState
-            v-if="app.reposLoaded && !app.repos.length"
-            icon="pi pi-folder"
-            :title="t('overview.noProjects')"
-            :text="t('overview.noProjectsText')"
-            compact
-          >
-            <Button
-              :label="t('common.syncNow')"
-              icon="pi pi-sync"
-              size="small"
-              :loading="app.syncing"
-              @click="app.syncNow()"
-            />
-          </EmptyState>
-          <EmptyState
-            v-else-if="app.reposLoaded && !topRepos.length"
-            icon="pi pi-check"
-            :title="t('issues.noOpen')"
-            :text="t('issues.nothingOpen')"
-            compact
-          />
-          <EChart
-            v-else-if="topRepos.length"
-            :option="reposOption"
-            :height="Math.max(120, topRepos.length * 34) + 'px'"
-            :label="t('overview.perProjectLabel')"
-          />
-        </div>
-      </section>
     </template>
   </div>
 </template>
@@ -629,6 +631,7 @@ function activityPath(event: string, kind?: string) {
   align-items: start;
 }
 
+.main-col,
 .side {
   display: flex;
   flex-direction: column;

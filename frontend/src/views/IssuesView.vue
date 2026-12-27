@@ -948,6 +948,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 8px 10px;
+  width: max-content;
   max-width: calc(100vw - var(--iw-side-offset, 0px) - 32px);
   padding: 10px 12px 10px 18px;
   transform: translateX(-50%);

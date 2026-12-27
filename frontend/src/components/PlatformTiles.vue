@@ -47,19 +47,21 @@ const tiles = computed(() =>
         tile
       />
       <div class="t-main">
-        <div class="t-head">
-          <span class="t-name">{{ p.name }}</span>
+        <div class="t-name">
+          {{ p.name }}
+        </div>
+        <div class="t-sub">
           <span
             class="t-state"
             :class="p.tone"
           ><span class="t-dot" />{{ !p.on ? t('platforms.setUp') : p.readOnly ? t('platforms.readOnlyShort') : t('platforms.state.' + p.state) }}</span>
-        </div>
-        <div class="t-sub">
           <template v-if="p.on">
-            <b class="mono">{{ p.projects }}</b> {{ t('platforms.projects', p.projects) }}
+            <span class="t-sep">·</span>
+            <span class="t-count"><b class="mono">{{ p.projects }}</b> {{ t('platforms.projects', p.projects) }}</span>
           </template>
           <template v-else>
-            {{ t('platforms.off') }}
+            <span class="t-sep">·</span>
+            <span class="t-count">{{ t('platforms.off') }}</span>
           </template>
         </div>
       </div>
@@ -107,13 +109,6 @@ const tiles = computed(() =>
   gap: 2px;
 }
 
-.t-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
 .t-name {
   font-weight: 600;
   white-space: nowrap;
@@ -122,8 +117,20 @@ const tiles = computed(() =>
 }
 
 .t-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
   font-size: calc(12px * var(--iw-fs, 1));
   color: var(--iw-muted);
+}
+
+.t-sep {
+  color: var(--iw-dimmed);
+  flex: none;
+}
+
+.t-count {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
