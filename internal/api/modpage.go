@@ -94,6 +94,9 @@ func (s *Server) handleModPageSave(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, "bad json")
 		return
 	}
+	if !edit.DryRun && s.refuseAgent(w, r) {
+		return
+	}
 	// The save outlives a closed tab: once sent it must finish (never re-sent).
 	res, err := ed.SaveModPage(context.WithoutCancel(r.Context()), project, edit)
 	if err != nil {

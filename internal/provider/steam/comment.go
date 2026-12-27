@@ -50,7 +50,7 @@ func (p *Provider) PostComment(ctx context.Context, fileID, body string, dryRun 
 	r := CommentResult{
 		Item: fileID, Creator: creator, Endpoint: p.postURL(creator, fileID),
 		Form: []string{"comment", "count", "feature2", "sessionid"}, BodyLength: utf8.RuneCountInString(text), Body: text,
-		SignedIn: s.SteamID != "" && s.LoginSecure != "" && s.SessionID != "" && !s.SessionExpired,
+		SignedIn: s.SteamID != "" && !s.SessionExpired && ((s.LoginSecure != "" && s.SessionID != "") || s.RefreshToken != ""),
 		DryRun:   dryRun, URL: p.fileURL(fileID),
 	}
 	if dryRun {

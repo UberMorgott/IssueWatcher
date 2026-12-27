@@ -396,3 +396,95 @@ func TestNativeReplyNeedsSession(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+type cookieBrowser struct {
+	fakeBrowser
+	cookies []browser.Cookie
+	err     error
+}
+
+func (c *cookieBrowser) Fetch(ctx context.Context, req browser.Request) (browser.Response, error) {
+	if c.err != nil {
+		return browser.Response{}, c.err
+	}
+	if req.Method != http.MethodPost && strings.Contains(req.URL, "/comments") {
+		return browser.Response{Status: 200, URL: req.URL, Body: `{"data":[],"pagination":{"index":0,"totalCount":0,"pageSize":20}}`}, nil
+	}
+	return c.fakeBrowser.Fetch(ctx, req)
+}
+
+func (c *cookieBrowser) Cookies(context.Context, []string) ([]browser.Cookie, error) {
+	return c.cookies, nil
+}
+
+func TestNativeKeylessChallengeFallsBackToBrowserAndPreservesFetchError(t *testing.T) {
+	// Keyless comment read challenged by Cloudflare falls back to Browser.Fetch instead of ErrRelogin.
+	s := newCFSite(t)
+	s.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("cf-mitigated", "challenge")
+		w.WriteHeader(http.StatusForbidden)
+	})
+	cb := &cookieBrowser{}
+	p := s.provider(t, nil, cb)
+	if r, err := p.b.page(t.Context(), 1437738, 1); err != nil || r.Total == nil || *r.Total != 0 {
+		t.Fatalf("browser fallback on keyless challenge: %+v, %v", r, err)
+	}
+
+	// Browser.Fetch error during probe must NOT be swallowed into ErrNotSignedIn.
+	hc := &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Cf-Mitigated": {"challenge"}}, Request: r,
+			Body: io.NopCloser(strings.NewReader("<title>Just a moment...</title>"))}, nil
+	})}
+	cb.err = browser.ErrChallenge
+	jar := websession.Memory([]websession.Cookie{{Name: "CobaltSession", Value: "good", Domain: "curseforge.com", Path: "/", Secure: true}}, "UA")
+	_, err := SignInSpecBrowser(hc, nil, cb).Probe(t.Context(), jar)
+	if !errors.Is(err, browser.ErrChallenge) || errors.Is(err, provider.ErrNotSignedIn) {
+		t.Fatalf("browser probe err = %v, want browser.ErrChallenge (not ErrNotSignedIn)", err)
+	}
+}
+
+func TestNativeBrowserPostUsesFreshBrowserXSRF(t *testing.T) {
+	s := newCFSite(t)
+	s.profileOK = true
+	orig := s.srv.Config.Handler
+	s.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/users/profile" {
+			w.Header().Set("cf-mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		orig.ServeHTTP(w, r)
+	})
+	cb := &cookieBrowser{cookies: []browser.Cookie{{Name: "XSRF-TOKEN", Value: "fresh-xsrf-999", Domain: ".curseforge.com", Path: "/"}}}
+	p := s.provider(t, s.cookies(), cb)
+	if _, err := p.Reply(t.Context(), "comment:1437738/"+firstRoot(t, s), "via browser"); err != nil {
+		t.Fatal(err)
+	}
+	if len(cb.reqs) < 2 || cb.reqs[len(cb.reqs)-1].Headers["X-XSRF-TOKEN"] != "fresh-xsrf-999" {
+		t.Fatalf("browser POST did not use fresh XSRF token: %+v", cb.reqs)
+	}
+}
+
+func TestNativeWidgetChallengeReturnsErrChallengeNotRelogin(t *testing.T) {
+	widgetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("cf-mitigated", "challenge")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(widgetSrv.Close)
+	hc := widgetSrv.Client()
+	if tr, ok := hc.Transport.(*http.Transport); ok {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // G402: httptest certificate
+	}
+	p := New(Options{Native: &NativeOptions{HTTP: hc, Site: "https://site.invalid", Widget: widgetSrv.URL, Browser: &fakeBrowser{}}})
+	if _, err := p.b.author(t.Context(), "Morgott"); !errors.Is(err, websession.ErrChallenge) || errors.Is(err, ErrRelogin) || errors.Is(err, provider.ErrRelogin) {
+		t.Fatalf("widget author challenge err = %v, want websession.ErrChallenge (not ErrRelogin)", err)
+	}
+	if _, err := p.b.project(t.Context(), 1437738); !errors.Is(err, websession.ErrChallenge) || errors.Is(err, ErrRelogin) || errors.Is(err, provider.ErrRelogin) {
+		t.Fatalf("widget project challenge err = %v, want websession.ErrChallenge (not ErrRelogin)", err)
+	}
+	// Keyless site read without browser also stays ErrChallenge, not ErrRelogin.
+	p2 := New(Options{Native: &NativeOptions{HTTP: hc, Site: widgetSrv.URL, Widget: widgetSrv.URL}})
+	if _, err := p2.b.page(t.Context(), 1437738, 1); !errors.Is(err, websession.ErrChallenge) || errors.Is(err, ErrRelogin) || errors.Is(err, provider.ErrRelogin) {
+		t.Fatalf("keyless site challenge err = %v, want websession.ErrChallenge (not ErrRelogin)", err)
+	}
+}

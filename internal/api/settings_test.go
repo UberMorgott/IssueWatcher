@@ -206,3 +206,15 @@ func jsonInt(n int64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
+
+func TestRefuseAgentSettings(t *testing.T) {
+	e := settingsEnv(t)
+	e.s.inAgentJob = func(uint32) bool { return true }
+	var res apiErr
+	if code := e.callAny(t, http.MethodPatch, "/api/settings", `{"revision":0,"patch":{"general":{"language":"en"}}}`, &res); code != http.StatusForbidden || res.Code != codeAgentCaller {
+		t.Fatalf("patch from agent: %d %+v", code, res)
+	}
+	if code := e.callAny(t, http.MethodPost, "/api/settings/reset", `{"revision":0,"section":"general"}`, &res); code != http.StatusForbidden || res.Code != codeAgentCaller {
+		t.Fatalf("reset from agent: %d %+v", code, res)
+	}
+}

@@ -60,6 +60,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, _ *http.Request) {
 // handleSettingsPatch: {revision, patch} where patch is a JSON merge patch of
 // the settings object. 409 = someone saved first (body: the current doc).
 func (s *Server) handleSettingsPatch(w http.ResponseWriter, r *http.Request) {
+	if s.refuseAgent(w, r) {
+		return
+	}
 	var req struct {
 		Revision *int            `json:"revision"`
 		Patch    json.RawMessage `json:"patch"`
@@ -73,6 +76,9 @@ func (s *Server) handleSettingsPatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSettingsReset(w http.ResponseWriter, r *http.Request) {
+	if s.refuseAgent(w, r) {
+		return
+	}
 	var req struct {
 		Revision *int   `json:"revision"`
 		Section  string `json:"section"`

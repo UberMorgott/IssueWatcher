@@ -103,6 +103,12 @@ type issueFetcher interface {
 	FetchChanged(ctx context.Context, project provider.Project, numbers []int) ([]provider.Item, error)
 }
 
+// projectWriteChecker reports whether the provider's credentials can write to
+// project (github.Provider: the GitHub App must be installed on the repo).
+type projectWriteChecker interface {
+	CanWriteProject(ctx context.Context, project string) (bool, error)
+}
+
 // discussionReader reads one discussion thread, or every thread of a mod when
 // thread is "", without touching the syncer's sweep state (factorio.Provider).
 type discussionReader interface {
@@ -192,6 +198,15 @@ func (s *Service) write(ctx context.Context, p provider.Provider, t Target, req 
 	}
 	if plan.BodyLength > plan.MaxLength {
 		return Result{}, errf(CodeTooLong, "%d characters, %s accepts at most %d", plan.BodyLength, t.Platform, plan.MaxLength)
+	}
+	if wc, ok := p.(projectWriteChecker); ok {
+		canWrite, err := wc.CanWriteProject(ctx, t.Project)
+		if err != nil {
+			return Result{}, mapErr(err)
+		}
+		if !canWrite {
+			return Result{}, errf(CodeReplyOff, "%s: GitHub App is not installed on %s (can read public issues, cannot post comments)", t.Platform, t.Project)
+		}
 	}
 	res.Plan = plan
 	if req.DryRun {

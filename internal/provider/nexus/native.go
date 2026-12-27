@@ -65,7 +65,7 @@ func SignInSpec(hc *http.Client, log *slog.Logger) signin.Spec {
 	n := &native{opts: NativeOptions{HTTP: hc}}
 	n.fill()
 	return signin.Spec{
-		Platform: Platform, LoginURL: signInURL,
+		Platform: Platform, LoginURL: signInURL, SilentRefreshURL: signInURL,
 		Domains: []string{"nexusmods.com"}, Origins: append([]string{siteOrigin}, SignInOrigins...),
 		SessionCookie: sessionCookie, Log: log,
 		Probe: func(ctx context.Context, jar *websession.Jar) (string, error) {
@@ -149,6 +149,9 @@ func (n *native) graphql(ctx context.Context, endpoint string, jar *websession.J
 	res, err := n.client(jar).Do(ctx, http.MethodPost, endpoint, h, body, jar == nil)
 	if err != nil {
 		return fmt.Errorf("nexus: graphql %s: %w", op, err)
+	}
+	if res.Status == http.StatusUnauthorized {
+		return fmt.Errorf("%w: nexus: graphql %s: HTTP 401: %s", provider.ErrNotSignedIn, op, snippet(res.Body))
 	}
 	var r struct {
 		Data   json.RawMessage `json:"data"`
@@ -392,28 +395,91 @@ func refused(status int) bool {
 	return status >= 400 && status < 500 && status != http.StatusRequestTimeout
 }
 
-func (n *native) signedIn() error {
-	if n.opts.Session == nil || !n.opts.Session.SignedIn() {
+func (n *native) ensureSignedIn(ctx context.Context) error {
+	if n.opts.Session == nil {
+		return fmt.Errorf("%w: nexus: not signed in (Settings › Платформы › Подключить)", provider.ErrNotSignedIn)
+	}
+	if !n.opts.Session.SignedIn() {
+		if err := n.opts.Session.Restore(ctx); err != nil {
+			n.log.Debug("nexus: sign-in restore before write failed", "err", err)
+		}
+	}
+	if !n.opts.Session.SignedIn() {
 		return fmt.Errorf("%w: nexus: not signed in (Settings › Платформы › Подключить)", provider.ErrNotSignedIn)
 	}
 	return nil
 }
 
+// refreshFor419 reloads pageURL (refreshing browser CSRF/session cookies) and
+// restores the stored session before a single retry of a 419 refusal.
+func (n *native) refreshFor419(ctx context.Context, pageURL string) error {
+	if pageURL != "" {
+		if v, ok := n.opts.Browser.(interface{ Visit(context.Context, string) error }); ok {
+			if err := v.Visit(ctx, pageURL); err != nil {
+				return err
+			}
+		}
+	}
+	if n.opts.Session != nil {
+		if err := n.opts.Session.Restore(ctx); err != nil {
+			if !errors.Is(err, browser.ErrNoBrowser) || n.opts.Session.SignedIn() {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (n *native) postComment(ctx context.Context, game string, mod int, text string, parent int) (postResult, error) {
-	if err := n.signedIn(); err != nil {
+	if err := n.ensureSignedIn(ctx); err != nil {
 		return postResult{}, err
 	}
+	modURL := n.modPage(game, mod)
 	cp, gid, tid, err := n.commentPage(ctx, game, mod, 1)
 	if err != nil {
 		return postResult{}, err
 	}
 	if cp.csrf == "" {
-		return postResult{}, fmt.Errorf("%w: nexus: no comment form token (signed out, or comments locked)", provider.ErrRelogin)
+		if rerr := n.refreshFor419(ctx, modURL); rerr != nil {
+			return postResult{}, rerr
+		}
+		if n.opts.Session != nil && !n.opts.Session.SignedIn() {
+			return postResult{}, fmt.Errorf("%w: nexus: no comment form token (signed out)", provider.ErrRelogin)
+		}
+		cp2, gid2, tid2, err2 := n.commentPage(ctx, game, mod, 1)
+		if err2 != nil {
+			return postResult{}, err2
+		}
+		cp, gid, tid = cp2, gid2, tid2
 	}
-	// addNewComment() of the site: the text is encodeURIComponent'd inside the form.
-	form := url.Values{"game_id": {strconv.Itoa(gid)}, "object_id": {strconv.Itoa(mod)}, "thread_id": {strconv.Itoa(tid)},
-		"post": {encodeURIComponent(text)}, "use_emo": {"0"}, "parent_id": {strconv.Itoa(parent)}, "_token": {cp.csrf}}
-	r, err := n.submit(ctx, "/mod/comment", n.modPage(game, mod), form)
+	if cp.csrf == "" {
+		return postResult{}, errors.New("nexus: cannot post comment: comments are locked or form unavailable")
+	}
+	send := func(csrf string) (browser.Response, error) {
+		// addNewComment() of the site: the text is encodeURIComponent'd inside the form.
+		form := url.Values{"game_id": {strconv.Itoa(gid)}, "object_id": {strconv.Itoa(mod)}, "thread_id": {strconv.Itoa(tid)},
+			"post": {encodeURIComponent(text)}, "use_emo": {"0"}, "parent_id": {strconv.Itoa(parent)}, "_token": {csrf}}
+		return n.submit(ctx, "/mod/comment", modURL, form)
+	}
+	r, err := send(cp.csrf)
+	if err == nil && r.Status == 419 {
+		// Stale CSRF token (nothing was saved): refresh once before rejecting.
+		if rerr := n.refreshFor419(ctx, modURL); rerr != nil {
+			return postResult{}, rerr
+		}
+		if n.opts.Session != nil && !n.opts.Session.SignedIn() {
+			return postResult{}, n.refusal(r)
+		}
+		cp2, gid2, tid2, err2 := n.commentPage(ctx, game, mod, 1)
+		if err2 != nil {
+			return postResult{}, err2
+		}
+		if cp2.csrf == "" {
+			return postResult{}, errors.New("nexus: cannot post comment: comments are locked or form unavailable")
+		}
+		gid, tid = gid2, tid2
+		r, err = send(cp2.csrf)
+	}
 	switch {
 	case err != nil:
 		return postResult{}, err
@@ -426,7 +492,7 @@ func (n *native) postComment(ctx context.Context, game string, mod int, text str
 }
 
 func (n *native) replyBug(ctx context.Context, issue int, text string) (postResult, error) {
-	if err := n.signedIn(); err != nil {
+	if err := n.ensureSignedIn(ctx); err != nil {
 		return postResult{}, err
 	}
 	bp, err := n.bugReplies(ctx, issue)
@@ -434,9 +500,42 @@ func (n *native) replyBug(ctx context.Context, issue int, text string) (postResu
 		return postResult{}, err
 	}
 	if bp.token == "" {
-		return postResult{}, fmt.Errorf("%w: nexus: no reply form token (signed out, issue closed, or not visible)", provider.ErrRelogin)
+		if rerr := n.refreshFor419(ctx, n.opts.Site+"/"); rerr != nil {
+			return postResult{}, rerr
+		}
+		if n.opts.Session != nil && !n.opts.Session.SignedIn() {
+			return postResult{}, fmt.Errorf("%w: nexus: no reply form token (signed out)", provider.ErrRelogin)
+		}
+		bp2, err2 := n.bugReplies(ctx, issue)
+		if err2 != nil {
+			return postResult{}, err2
+		}
+		bp = bp2
 	}
-	r, err := n.submit(ctx, fmt.Sprintf("/mod_bug/%d/reply", issue), "", url.Values{"content": {text}, "_token": {bp.token}})
+	if bp.token == "" {
+		return postResult{}, errors.New("nexus: cannot reply to bug: issue is closed or reply form unavailable")
+	}
+	send := func(tok string) (browser.Response, error) {
+		return n.submit(ctx, fmt.Sprintf("/mod_bug/%d/reply", issue), "", url.Values{"content": {text}, "_token": {tok}})
+	}
+	r, err := send(bp.token)
+	if err == nil && r.Status == 419 {
+		// Stale CSRF token (nothing was saved): refresh once before rejecting.
+		if rerr := n.refreshFor419(ctx, n.opts.Site+"/"); rerr != nil {
+			return postResult{}, rerr
+		}
+		if n.opts.Session != nil && !n.opts.Session.SignedIn() {
+			return postResult{}, n.refusal(r)
+		}
+		bp2, err2 := n.bugReplies(ctx, issue)
+		if err2 != nil {
+			return postResult{}, err2
+		}
+		if bp2.token == "" {
+			return postResult{}, errors.New("nexus: cannot reply to bug: issue is closed or reply form unavailable")
+		}
+		r, err = send(bp2.token)
+	}
 	if err != nil {
 		return postResult{}, err
 	}

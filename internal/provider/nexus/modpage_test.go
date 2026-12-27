@@ -279,3 +279,98 @@ func TestModPageAndSave401RejectSession(t *testing.T) {
 		t.Fatalf("after save 419: status = %+v, %v (want signed out)", st, err)
 	}
 }
+
+func TestModPageSave419RetriesOnceAndSucceeds(t *testing.T) {
+	attempts := 0
+	p, es, _ := newEditorNative(t, editableSettings, func(req browser.Request) browser.Response {
+		attempts++
+		if attempts == 1 {
+			return browser.Response{Status: 419, Body: "CSRF expired"}
+		}
+		return saveOK(req)
+	})
+	res, err := p.SaveModPage(context.Background(), project202, provider.ModPageEdit{Version: new("0.3.0")})
+	if err != nil || !res.Saved || len(es.posts()) != 2 {
+		t.Fatalf("save after 419 = %+v, %v, posts %d", res, err, len(es.posts()))
+	}
+	if st, err := p.LoginStatus(context.Background()); err != nil || !st.LoggedIn {
+		t.Fatalf("session rejected after recoverable 419: %+v, %v", st, err)
+	}
+}
+
+func TestModPagePlainHTTP401TriggersRestoreAndRetry(t *testing.T) {
+	var modCalls, probeCalls int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			OperationName string `json:"operationName"`
+			Query         string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&q)
+		switch {
+		case strings.Contains(q.Query, "game(domainName"):
+			_, _ = w.Write([]byte(`{"data":{"game":{"id":5108}}}`))
+		case q.OperationName == "Mod":
+			modCalls++
+			if modCalls == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte("Unauthorized"))
+				return
+			}
+			_, _ = w.Write([]byte(editorMod202))
+		default:
+			http.Error(w, "unknown", 400)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	hc := srv.Client()
+	if tr, ok := hc.Transport.(*http.Transport); ok {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // G402: httptest certificate
+	}
+	jar, _ := websession.Open(filepath.Join(t.TempDir(), "nexus.json"))
+	_ = jar.Replace([]websession.Cookie{{Name: "nexusmods_session", Value: "x", Domain: ".nexusmods.com", Path: "/"}}, "UA", "UberMorgott", signin.SourceWindow)
+	mgr := signin.New(signin.Spec{Platform: Platform, Probe: func(_ context.Context, j *websession.Jar) (string, error) {
+		probeCalls++
+		return j.Account(), nil
+	}}, jar, nil)
+	es := &editorSite{settings: editableSettings, save: saveOK}
+	p := New(Options{Native: &NativeOptions{Browser: es, HTTP: hc, GraphQL: srv.URL + "/v2/graphql", APIRouter: srv.URL + "/graphql", Session: mgr}})
+
+	pg, err := p.ModPage(context.Background(), project202)
+	if err != nil || pg.Name != "Wartales MP" || modCalls != 2 || probeCalls != 1 {
+		t.Fatalf("ModPage = %+v, err=%v, modCalls=%d, probeCalls=%d", pg, err, modCalls, probeCalls)
+	}
+}
+
+func TestModPage419TransientRestoreErrorNotRejected(t *testing.T) {
+	p, es, _ := newEditorNative(t, editableSettings, func(browser.Request) browser.Response {
+		return browser.Response{Status: 419, Body: "CSRF expired"}
+	})
+	jar, _ := websession.Open(filepath.Join(t.TempDir(), "nexus.json"))
+	_ = jar.Replace([]websession.Cookie{{Name: "nexusmods_session", Value: "x", Domain: ".nexusmods.com", Path: "/"}}, "UA", "UberMorgott", signin.SourceWindow)
+	mgr := signin.New(signin.Spec{Platform: Platform, Probe: func(context.Context, *websession.Jar) (string, error) {
+		return "", browser.ErrChallenge
+	}}, jar, nil)
+	p.b.(*native).opts.Session = mgr
+
+	// Save POST 419 with transient Restore failure returns ErrChallenge, not ErrRelogin.
+	if _, err := p.SaveModPage(context.Background(), project202, provider.ModPageEdit{Version: new("0.3.0")}); !errors.Is(err, browser.ErrChallenge) || errors.Is(err, provider.ErrRelogin) {
+		t.Fatalf("save 419 transient restore err = %v", err)
+	}
+	if st, err := p.LoginStatus(context.Background()); err != nil || !st.LoggedIn {
+		t.Fatalf("save 419 transient restore rejected session: %+v, %v", st, err)
+	}
+
+	// Settings GET 419 with transient Restore failure returns ErrChallenge, not ErrRelogin.
+	es.extra = func(req browser.Request) (browser.Response, bool) {
+		if strings.HasPrefix(req.URL, "https://www.nexusmods.com/api/flamework/mods/settings?") {
+			return browser.Response{Status: 419, Body: "CSRF expired"}, true
+		}
+		return browser.Response{}, false
+	}
+	if _, err := p.ModPage(context.Background(), project202); !errors.Is(err, browser.ErrChallenge) || errors.Is(err, provider.ErrRelogin) {
+		t.Fatalf("settings 419 transient restore err = %v", err)
+	}
+	if st, err := p.LoginStatus(context.Background()); err != nil || !st.LoggedIn {
+		t.Fatalf("settings 419 transient restore rejected session: %+v, %v", st, err)
+	}
+}

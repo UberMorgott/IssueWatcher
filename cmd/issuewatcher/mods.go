@@ -282,6 +282,11 @@ func (m *modPlatforms) Platforms(ctx context.Context) []api.PlatformStatus {
 			ps.Capabilities.Kinds = []string{}
 		}
 		src, synced := sources[id]
+		if c, ok := m.checks[id]; ok && c.State != "" && c.State != api.PlatformConnected &&
+			synced && src.Account != "" && src.LastError == "" && !src.Relogin &&
+			src.LastSync != "" && (c.CheckedAt == "" || src.LastSync >= c.CheckedAt) {
+			delete(m.checks, id)
+		}
 		switch {
 		case !ps.Enabled:
 			ps.State = api.PlatformDisabled
@@ -305,8 +310,8 @@ func (m *modPlatforms) Platforms(ctx context.Context) []api.PlatformStatus {
 		default:
 			ps.State = api.PlatformUnknown
 		}
-		// A background Nexus check can restore or lose sign-in after the cached check.
-		if mp := m.live[id]; id == nexus.Platform && mp != nil && mp.session != nil && ps.State == api.PlatformConnected {
+		// A background check can restore or lose sign-in after the cached check.
+		if mp := m.live[id]; mp != nil && mp.session != nil && ps.State == api.PlatformConnected {
 			ps.Session = api.SessionNone
 			if l := mp.session.Status(); l.LoggedIn {
 				ps.Session = l.Source
@@ -350,7 +355,7 @@ func (m *modPlatforms) Check(ctx context.Context, id string) (api.PlatformStatus
 		if res.Account, err = p.Account(ctx); err == nil {
 			_, err = p.ListProjects(ctx)
 		}
-		if st, serr := m.steam.Status(); err == nil && serr == nil && st.HasCookies {
+		if st, serr := m.steam.Status(); err == nil && serr == nil && (st.HasCookies || st.SignedIn) {
 			err = m.steam.CheckSession(ctx)
 		}
 		if err == nil {
@@ -669,12 +674,12 @@ func (m *modPlatforms) refreshSessions(ctx context.Context) {
 // steamSession maps the Steam settings view to PlatformStatus.Session.
 func steamSession(st steam.Status) string {
 	switch {
-	case !st.HasCookies:
-		return api.SessionNone
 	case st.SignedIn:
 		return api.SessionQR
-	default:
+	case st.HasCookies:
 		return api.SessionManual
+	default:
+		return api.SessionNone
 	}
 }
 

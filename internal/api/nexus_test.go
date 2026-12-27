@@ -74,3 +74,13 @@ func TestNexusAPIKeyWriteOnly(t *testing.T) {
 		t.Fatalf("remove: %d %s", code, body)
 	}
 }
+
+func TestRefuseAgentNexusKeySave(t *testing.T) {
+	keys := nexus.NewKeys(nexus.KeysOptions{Dir: filepath.Join(t.TempDir(), "secrets")})
+	e := newEnv(t, func(o *Options) { o.NexusKey = keys })
+	e.s.inAgentJob = func(uint32) bool { return true }
+	var res apiErr
+	if code := e.callAny(t, http.MethodPut, "/api/providers/nexus", `{"apiKey":"x"}`, &res); code != http.StatusForbidden || res.Code != codeAgentCaller {
+		t.Fatalf("nexus key save from agent: %d %+v", code, res)
+	}
+}

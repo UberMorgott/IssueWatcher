@@ -41,9 +41,13 @@ type Probe func(ctx context.Context, jar *websession.Jar) (string, error)
 type Spec struct {
 	Platform string
 	LoginURL string
-	Domains  []string // cookie domains captured and cleared
-	Origins  []string // storage cleared on «Выйти»
-	Probe    Probe
+	// SilentRefreshURL, when set (else LoginURL), is visited headlessly in the
+	// persistent browser profile during Restore when static cookies fail
+	// verification, so SSO / remember-me cookies can renew the session.
+	SilentRefreshURL string
+	Domains          []string // cookie domains captured and cleared
+	Origins          []string // storage cleared on «Выйти»
+	Probe            Probe
 	// SessionCookie is the cookie that carries the sign-in ("" = any live
 	// cookie): once it expires the session is gone, whatever tracking or
 	// Cloudflare cookies outlive it.
@@ -60,6 +64,11 @@ const (
 	SourceStored  = "stored"
 )
 
+type restoreCall struct {
+	done chan struct{}
+	err  error
+}
+
 // Manager runs one platform's sign-ins; transitions are serialized.
 //
 // One attempt at a time: a «Подключить» registers its attempt (cancel + done)
@@ -73,6 +82,9 @@ type Manager struct {
 	br    Browser
 	lease *lease
 	gate  chan struct{} // one attempt's checks at a time
+
+	restoreMu sync.Mutex // singleflight deduplication for Restore
+	restoring *restoreCall
 
 	mu             sync.Mutex
 	epoch          uint64 // bumped by Cancel: an older attempt stores nothing
@@ -133,7 +145,130 @@ func New(spec Spec, jar *websession.Jar, br Browser) *Manager {
 	if spec.Log == nil {
 		spec.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Manager{spec: spec, jar: jar, br: br, lease: leaseOf(br), gate: make(chan struct{}, 1)}
+	m := &Manager{spec: spec, jar: jar, br: br, lease: leaseOf(br), gate: make(chan struct{}, 1)}
+	if reg, ok := br.(interface {
+		RegisterSync(origins, domains []string, fn func([]browser.Cookie, string))
+	}); ok && len(spec.Origins) > 0 && len(spec.Domains) > 0 {
+		reg.RegisterSync(spec.Origins, spec.Domains, m.syncFromBrowser)
+	}
+	return m
+}
+
+// SyncCookies updates the stored jar from the browser profile's live cookies
+// when a verified session is already stored (used to pick up rotated XSRF or
+// clearance cookies without re-probing).
+func (m *Manager) SyncCookies(ctx context.Context) {
+	if m == nil || m.br == nil {
+		return
+	}
+	cks, err := m.br.Cookies(ctx, m.spec.Domains)
+	if err != nil || len(cks) == 0 {
+		return
+	}
+	m.syncFromBrowser(cks, m.br.UserAgent())
+}
+
+func (m *Manager) isAuxiliaryCookie(name string) bool {
+	if m.spec.SessionCookie != "" && strings.EqualFold(name, m.spec.SessionCookie) {
+		return false
+	}
+	switch strings.ToLower(name) {
+	case "xsrf-token", "x-xsrf-token", "csrftoken", "csrf_token", "cf_clearance", "__cf_bm", "_cfuvid":
+		return true
+	}
+	return false
+}
+
+// sameSession reports whether cand carries the same verified session identity
+// as cur so auxiliary cookie rotation can sync without re-probing.
+func (m *Manager) sameSession(cur, cand *websession.Jar) bool {
+	if m.spec.SessionCookie != "" {
+		tok := cur.Value(m.spec.SessionCookie)
+		if tok == "" || !cur.Live(m.spec.SessionCookie) || !cand.Live(m.spec.SessionCookie) || cand.Value(m.spec.SessionCookie) != tok {
+			return false
+		}
+	}
+	now := time.Now()
+	authMap := func(cks []websession.Cookie) map[string]string {
+		out := make(map[string]string, len(cks))
+		for _, c := range cks {
+			if m.isAuxiliaryCookie(c.Name) {
+				continue
+			}
+			if !c.Expires.IsZero() && !c.Expires.After(now) {
+				continue
+			}
+			if c.Value != "" {
+				out[c.Name+"\x00"+strings.ToLower(c.Domain)+"\x00"+c.Path] = c.Value
+			}
+		}
+		return out
+	}
+	a, b := authMap(cur.Cookies()), authMap(cand.Cookies())
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// mergeAuxiliaryCookies keeps non-auxiliary cookies from cur intact and updates
+// only safe auxiliary cookies from cand.
+func (m *Manager) mergeAuxiliaryCookies(cur, cand []websession.Cookie) []websession.Cookie {
+	out := make([]websession.Cookie, 0, len(cur))
+	for _, c := range cur {
+		if !m.isAuxiliaryCookie(c.Name) {
+			out = append(out, c)
+		}
+	}
+	for _, c := range cand {
+		if m.isAuxiliaryCookie(c.Name) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (m *Manager) syncFromBrowser(cks []browser.Cookie, ua string) {
+	if len(cks) == 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.signedOut || m.waiting || m.rejected {
+		m.mu.Unlock()
+		return
+	}
+	epoch := m.epoch
+	m.mu.Unlock()
+	account := m.jar.Account()
+	if account == "" {
+		return
+	}
+	conv := websession.FromBrowser(cks)
+	cand := websession.Memory(conv, ua)
+	if !m.sameSession(m.jar, cand) {
+		return
+	}
+	if slices.Equal(m.jar.Cookies(), m.mergeAuxiliaryCookies(m.jar.Cookies(), conv)) {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.epoch != epoch || m.signedOut || m.waiting || m.rejected {
+		return
+	}
+	if m.jar.Account() != account || !m.sameSession(m.jar, cand) {
+		return
+	}
+	merged := m.mergeAuxiliaryCookies(m.jar.Cookies(), conv)
+	if slices.Equal(m.jar.Cookies(), merged) {
+		return
+	}
+	_ = m.jar.Replace(merged, cmp(ua, m.jar.UserAgent()), account, cmp(m.jar.Source(), SourceProfile))
 }
 
 // Jar is the stored session.
@@ -206,12 +341,37 @@ func (m *Manager) Login(ctx context.Context) (provider.Login, error) {
 	return m.attempt(ctx, true)
 }
 
-// Restore checks the saved sign-in and the app's own profile without opening a window.
+// Restore checks the saved sign-in and the app's own profile (bouncing
+// SilentRefreshURL headlessly if needed) without opening a window. Concurrent
+// callers share one in-flight restore.
 func (m *Manager) Restore(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	_, err := m.attempt(ctx, false)
-	return err
+	if m.spec.Probe == nil {
+		return nil
+	}
+	m.restoreMu.Lock()
+	if c := m.restoring; c != nil {
+		m.restoreMu.Unlock()
+		select {
+		case <-c.done:
+			return c.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	c := &restoreCall{done: make(chan struct{})}
+	m.restoring = c
+	m.restoreMu.Unlock()
+
+	rctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer func() {
+		cancel()
+		m.restoreMu.Lock()
+		m.restoring = nil
+		m.restoreMu.Unlock()
+		close(c.done)
+	}()
+	_, c.err = m.attempt(rctx, false)
+	return c.err
 }
 
 // OnWindowSignIn registers the completion handler before the manager is used.
@@ -255,9 +415,24 @@ func (m *Manager) attempt(ctx context.Context, interactive bool) (provider.Login
 	return m.login(actx, epoch, interactive)
 }
 
+// isTransient reports errors that must never trigger Reject (challenges, timeouts, cancellations).
+func isTransient(err error) bool {
+	return errors.Is(err, websession.ErrChallenge) || errors.Is(err, browser.ErrChallenge) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+// isAuthRefusal reports a confirmed platform authentication refusal.
+func isAuthRefusal(err error) bool {
+	return (errors.Is(err, provider.ErrNotSignedIn) || errors.Is(err, provider.ErrRelogin)) && !isTransient(err)
+}
+
 func (m *Manager) login(ctx context.Context, epoch uint64, interactive bool) (provider.Login, error) {
 	// (1) the stored session.
-	if m.SignedIn() {
+	var (
+		storedUnauth bool
+		storedToken  string
+	)
+	if m.SignedIn() && m.spec.Probe != nil {
 		acc, err := m.spec.Probe(ctx, m.jar)
 		switch {
 		case err == nil:
@@ -267,20 +442,55 @@ func (m *Manager) login(ctx context.Context, epoch uint64, interactive bool) (pr
 				return provider.Login{Detail: detailCancelled}, nil
 			}
 			return provider.Login{LoggedIn: true, Account: acc, Source: cmp(m.jar.Source(), SourceStored)}, nil
-		case !errors.Is(err, provider.ErrNotSignedIn):
+		case !isAuthRefusal(err):
 			return provider.Login{}, err
 		default:
-			m.Reject()
+			// Defer Reject until silent profile capture and headless bounce fail definitively.
+			storedUnauth = true
+			storedToken = m.sessionToken(m.jar)
 		}
 	}
 	if m.br == nil {
+		if storedUnauth && m.current(epoch) {
+			m.Reject()
+		}
 		return provider.Login{}, browser.ErrNoBrowser
 	}
 	// (2) our profile is already signed in.
-	if acc, ok, err := m.capture(ctx, SourceProfile, epoch); err != nil {
+	acc, ok, hadCookies, err := m.capture(ctx, SourceProfile, epoch, storedToken)
+	if err != nil {
 		return provider.Login{}, err
-	} else if ok {
+	}
+	if ok {
 		return provider.Login{LoggedIn: true, Account: acc, Source: SourceProfile, Browser: m.br.Name()}, nil
+	}
+	// (2b) silent headless bounce so SSO / remember-me cookies can renew the session.
+	bounceFailed := false
+	bounceURL := cmp(m.spec.SilentRefreshURL, m.spec.LoginURL)
+	if v, canVisit := m.br.(interface{ Visit(context.Context, string) error }); canVisit && bounceURL != "" &&
+		(storedUnauth || hadCookies || len(m.jar.Cookies()) > 0) && m.current(epoch) {
+		if verr := v.Visit(ctx, bounceURL); verr != nil {
+			bounceFailed = true
+			if !interactive {
+				return provider.Login{}, verr
+			}
+			m.spec.Log.Debug("silent refresh bounce failed", "platform", m.spec.Platform, "err", verr)
+		} else {
+			// Server-side SSO renewal may keep the same cookie value; always probe after bounce.
+			acc, ok, _, err = m.capture(ctx, SourceProfile, epoch, "")
+			if err != nil {
+				bounceFailed = true
+				if !interactive {
+					return provider.Login{}, err
+				}
+				m.spec.Log.Debug("silent refresh probe failed", "platform", m.spec.Platform, "err", err)
+			} else if ok {
+				return provider.Login{LoggedIn: true, Account: acc, Source: SourceProfile, Browser: m.br.Name()}, nil
+			}
+		}
+	}
+	if storedUnauth && !bounceFailed && m.current(epoch) {
+		m.Reject()
 	}
 	if !interactive {
 		return provider.Login{}, nil
@@ -344,35 +554,36 @@ func (m *Manager) windowState() provider.Login {
 }
 
 // capture probes the profile's cookies and stores them when signed in (and
-// the attempt of epoch is still current).
-func (m *Manager) capture(ctx context.Context, source string, epoch uint64) (string, bool, error) {
+// the attempt of epoch is still current). hadCookies reports whether the
+// profile held any cookies for the platform's domains.
+func (m *Manager) capture(ctx context.Context, source string, epoch uint64, skipToken string) (string, bool, bool, error) {
 	cks, err := m.br.Cookies(ctx, m.spec.Domains)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	if len(cks) == 0 {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	cand := websession.Memory(websession.FromBrowser(cks), m.br.UserAgent())
 	if m.spec.SessionCookie != "" && !cand.Live(m.spec.SessionCookie) {
-		return "", false, nil
+		return "", false, true, nil
 	}
-	if m.isRejectedToken(cand) {
-		return "", false, nil
+	if m.isRejectedToken(cand) || (skipToken != "" && m.sessionToken(cand) == skipToken) {
+		return "", false, true, nil
 	}
 	acc, err := m.spec.Probe(ctx, cand)
 	switch {
-	case errors.Is(err, provider.ErrNotSignedIn):
-		return "", false, nil
+	case isAuthRefusal(err):
+		return "", false, true, nil
 	case err != nil:
-		return "", false, err
+		return "", false, true, err
 	}
 	ok, err := m.store(epoch, func() error { return m.jar.Replace(cand.Cookies(), cand.UserAgent(), acc, source) })
 	if err != nil || !ok {
-		return "", false, err
+		return "", false, true, err
 	}
 	m.spec.Log.Info("session captured", "platform", m.spec.Platform, "source", source, "account", acc)
-	return acc, true, nil
+	return acc, true, true, nil
 }
 
 func (m *Manager) wait(ctx context.Context, cancel context.CancelFunc, done chan struct{}, epoch uint64) {
@@ -408,7 +619,7 @@ func (m *Manager) wait(ctx context.Context, cancel context.CancelFunc, done chan
 			return
 		}
 		pctx, pcancel := context.WithTimeout(ctx, 30*time.Second)
-		_, ok, err := m.capture(pctx, SourceWindow, epoch)
+		_, ok, _, err := m.capture(pctx, SourceWindow, epoch, "")
 		pcancel()
 		if err != nil {
 			m.spec.Log.Debug("sign-in probe failed", "platform", m.spec.Platform, "err", err)

@@ -62,7 +62,7 @@ func (p *Provider) withSession(ctx context.Context, post func(Settings) (provide
 	if err != nil {
 		return provider.Comment{}, err
 	}
-	if s.SteamID == "" || s.LoginSecure == "" || s.SessionID == "" {
+	if s.SteamID == "" || ((s.LoginSecure == "" || s.SessionID == "") && s.RefreshToken == "") {
 		return provider.Comment{}, fmt.Errorf("%w: sign in to Steam to post", provider.ErrNotSignedIn)
 	}
 	if s, err = p.ensureFresh(ctx, s); err != nil {

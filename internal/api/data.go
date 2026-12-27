@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/UberMorgott/issuewatcher/internal/provider"
-	"github.com/UberMorgott/issuewatcher/internal/provider/curseforge"
 	"github.com/UberMorgott/issuewatcher/internal/provider/modkit"
 	"github.com/UberMorgott/issuewatcher/internal/store"
 	"github.com/UberMorgott/issuewatcher/internal/syncer"
@@ -28,7 +27,7 @@ import (
 //	POST /api/items/{id}/read            clear unread (tray badge)
 //	POST /api/items/{id}/unread          set unread again (open items only)
 //	POST /api/items/read {ids, unread}   bulk read (unread=true: mark unread) → {changed}
-//	POST /api/items/resolve {ids, resolved}  local «Решено» flag of comment threads and Factorio bugs → {changed}
+//	POST /api/items/resolve {ids, resolved}  local «Решено» flag of items not closed on the platform → {changed}
 //	POST /api/items/{id}/comments {body} reply on the platform
 //	GET  /api/stats?project=&weeks=      totals + weekly series (issues and bug reports; comment threads apart); per-project totals when project omitted
 //	GET  /api/sync   POST /api/sync       poller status / sync now
@@ -343,7 +342,7 @@ func (s *Server) handleReadMany(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleResolve sets ({ids, resolved: true}) or clears the local «Решено» flag
-// of comment threads and Factorio bugs → {changed}. Nothing is sent to the platform.
+// of items not closed on their platform → {changed}. Nothing is sent to the platform.
 func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	ids, resolved, ok := itemIDs(w, r, "resolved")
 	if !ok {
@@ -399,7 +398,7 @@ func (s *Server) handleReply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, c)
 	case errors.Is(err, store.ErrNotFound):
 		errJSON(w, http.StatusNotFound, "not found")
-	case errors.Is(err, curseforge.ErrRelogin):
+	case errors.Is(err, provider.ErrRelogin):
 		s.replyConflict(w, r, id, "relogin", "sign in to %s again")
 	case errors.Is(err, provider.ErrNotSignedIn):
 		s.replyConflict(w, r, id, "not_signed_in", "not signed in to %s")

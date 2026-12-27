@@ -38,6 +38,9 @@ func (s *Server) handleNexus(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleNexusSave(w http.ResponseWriter, r *http.Request) {
+	if s.refuseAgent(w, r) {
+		return
+	}
 	var req struct {
 		APIKey *string `json:"apiKey"`
 	}

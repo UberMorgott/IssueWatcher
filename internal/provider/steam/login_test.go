@@ -31,6 +31,8 @@ type fakeAuth struct {
 	valid     []string // accepted steamLoginSecure values
 	finalized int
 	failFinal int      // finalizelogin answers this HTTP status (0 = normal)
+	finalErr  int      // finalizelogin answers {"error": finalErr} (0 = normal)
+	finalHold chan struct{} // non-nil: finalizelogin blocks until closed
 	clientID  string   // client_id the polls must carry (rotates on the first poll)
 	profiles  int      // hits on the member's profile (the last step of a session check)
 	posts     []string // Cookie headers of comment posts
@@ -94,8 +96,19 @@ func (f *fakeAuth) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.finalized++
-		if f.failFinal != 0 {
-			http.Error(w, "unavailable", f.failFinal)
+		hold := f.finalHold
+		failFinal, finalErr := f.failFinal, f.finalErr
+		if hold != nil {
+			f.mu.Unlock()
+			<-hold
+			f.mu.Lock()
+		}
+		if failFinal != 0 {
+			http.Error(w, "unavailable", failFinal)
+			return
+		}
+		if finalErr != 0 {
+			writeJSON(w, map[string]any{"error": finalErr})
 			return
 		}
 		if r.FormValue("nonce") != f.refresh || len(r.FormValue("sessionid")) != 24 || r.Header.Get("Origin") != f.base {
@@ -465,5 +478,144 @@ func TestTransientRefreshErrorKeepsSession(t *testing.T) {
 	}
 	if s, _ := p.Status(); s.Session != SessionVerified {
 		t.Fatalf("after retry %q", s.Session)
+	}
+}
+
+func TestFinalizeEResultClassification(t *testing.T) {
+	f := newFakeAuth(t)
+	p := f.provider(t, t.TempDir(), nil)
+	signInQR(t, p)
+
+	// Transient EResult codes (Fail=2, ServiceUnavailable=20, RateLimitExceeded=84) must NOT expire session.
+	for _, code := range []int{2, 10, 16, 20, 84} {
+		f.mu.Lock()
+		f.valid = append(f.valid, "revoked")
+		f.finalErr = code
+		f.mu.Unlock()
+		err := p.CheckSession(t.Context())
+		if err == nil || errors.Is(err, ErrRefreshExpired) || errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("EResult %d: got %v, want transient error", code, err)
+		}
+		if s, _ := p.Status(); s.Session == SessionExpired || !p.Capabilities().Reply {
+			t.Fatalf("EResult %d expired session: %+v", code, s)
+		}
+	}
+
+	// Explicit auth refusal EResult (Expired=27) MUST expire session.
+	f.mu.Lock()
+	f.finalErr = 27
+	f.mu.Unlock()
+	if err := p.CheckSession(t.Context()); !errors.Is(err, ErrRefreshExpired) {
+		t.Fatalf("EResult 27: got %v, want ErrRefreshExpired", err)
+	}
+	if s, _ := p.Status(); s.Session != SessionExpired || p.Capabilities().Reply {
+		t.Fatalf("EResult 27 did not expire session: %+v", s)
+	}
+}
+
+func TestRefreshMutexDeduplicatesConcurrentRenewals(t *testing.T) {
+	f := newFakeAuth(t)
+	f.exp = time.Now().Add(-time.Hour) // near-expiry triggers refresh
+	p := f.provider(t, t.TempDir(), nil)
+	signInQR(t, p)
+
+	f.mu.Lock()
+	f.exp = time.Now().Add(24 * time.Hour) // next issued token will be fresh
+	f.finalHold = make(chan struct{})
+	before := f.finalized
+	f.mu.Unlock()
+
+	s, err := p.current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range 2 {
+		wg.Go(func() { _, errs[i] = p.refresh(t.Context(), s) })
+	}
+	time.Sleep(30 * time.Millisecond)
+	close(f.finalHold)
+	wg.Wait()
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatalf("concurrent refresh errs = %v", errs)
+	}
+	f.mu.Lock()
+	calls := f.finalized - before
+	f.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("finalizelogin calls = %d, want 1", calls)
+	}
+}
+
+func TestAccountProactivelyRenewsAndCapabilitiesAllowRefreshToken(t *testing.T) {
+	f := newFakeAuth(t)
+	f.exp = time.Now().Add(-time.Hour)
+	p := f.provider(t, t.TempDir(), nil)
+	signInQR(t, p)
+
+	// Mark cookies unverified (simulating stale/missing cookies with valid RefreshToken).
+	p.mu.Lock()
+	p.settings.Verified = false
+	p.settings.LoginSecure = ""
+	p.mu.Unlock()
+	if !p.Capabilities().Reply {
+		t.Fatal("Capabilities().Reply must stay true when a non-expired RefreshToken is stored")
+	}
+
+	f.mu.Lock()
+	f.exp = time.Now().Add(24 * time.Hour)
+	before := f.finalized
+	f.mu.Unlock()
+	if acc, err := p.Account(t.Context()); err != nil || acc != ownerID {
+		t.Fatalf("Account = %q, %v", acc, err)
+	}
+	f.mu.Lock()
+	calls := f.finalized - before
+	f.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("Account proactive refresh calls = %d, want 1", calls)
+	}
+	if s, _ := p.Status(); s.Session != SessionVerified {
+		t.Fatalf("status after proactive refresh = %+v", s)
+	}
+}
+
+func TestCheckSessionRefreshesWhenCookiesEmptyWithRefreshToken(t *testing.T) {
+	f := newFakeAuth(t)
+	p := f.provider(t, t.TempDir(), nil)
+	signInQR(t, p)
+
+	// Clear stored cookies while keeping RefreshToken + SteamID.
+	p.mu.Lock()
+	p.settings.LoginSecure, p.settings.SessionID, p.settings.Verified = "", "", false
+	p.mu.Unlock()
+	if st, _ := p.Status(); st.HasCookies || !st.SignedIn {
+		t.Fatalf("pre-check status = %+v", st)
+	}
+
+	before := f.finalized
+	if err := p.CheckSession(t.Context()); err != nil {
+		t.Fatalf("CheckSession with empty cookies + RefreshToken = %v", err)
+	}
+	if f.finalized != before+1 {
+		t.Fatalf("finalizelogin calls = %d → %d, want 1 renewal", before, f.finalized)
+	}
+	if st, _ := p.Status(); !st.HasCookies || st.Session != SessionVerified || !st.SignedIn {
+		t.Fatalf("post-check status = %+v", st)
+	}
+
+	// If RefreshToken itself is refused while cookies are empty, Session reports expired.
+	p.mu.Lock()
+	p.settings.LoginSecure, p.settings.SessionID, p.settings.Verified = "", "", false
+	p.mu.Unlock()
+	f.mu.Lock()
+	f.refresh = "other-token"
+	f.mu.Unlock()
+	if err := p.CheckSession(t.Context()); !errors.Is(err, ErrRefreshExpired) {
+		t.Fatalf("refused refresh err = %v, want ErrRefreshExpired", err)
+	}
+	if st, _ := p.Status(); st.Session != SessionExpired {
+		t.Fatalf("refused refresh status = %+v, want expired", st)
 	}
 }

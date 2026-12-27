@@ -199,7 +199,7 @@ func (p *Provider) apiKey(ctx context.Context) (string, bool, error) {
 	if !errors.Is(err, ErrNoAPIKey) {
 		return key, false, err
 	}
-	if _, err := p.opts.Keys.Create(ctx, p.jar()); err != nil {
+	if _, err := p.opts.Keys.CreateFromSession(ctx, p.opts.Session); err != nil {
 		return "", false, err
 	}
 	key, err = p.opts.Keys.Key()
@@ -380,11 +380,24 @@ func (p *Provider) Publish(ctx context.Context, project provider.Project, req pr
 		return res, nil
 	}
 
-	key, _, err := p.apiKey(ctx)
+	key, created, err := p.apiKey(ctx)
 	if err != nil {
 		return fail(provider.StageResolve, err)
 	}
 	uploadURL, err := p.initUpload(ctx, key, mod)
+	if errors.Is(err, ErrBadAPIKey) && !created {
+		// Revoked/invalid stored key: silently recreate once via CreateFromSession and retry.
+		hasSession := p.opts.Session != nil && (p.opts.Session.SignedIn() || (p.opts.Session.Jar() != nil && !p.opts.Session.Jar().Empty()))
+		if _, cerr := p.opts.Keys.CreateFromSession(ctx, p.opts.Session); cerr != nil {
+			if hasSession || !errors.Is(cerr, ErrNoAPIKey) {
+				return fail(provider.StageUpload, cerr)
+			}
+		} else if newKey, kerr := p.opts.Keys.Key(); kerr != nil {
+			return fail(provider.StageUpload, kerr)
+		} else {
+			uploadURL, err = p.initUpload(ctx, newKey, mod)
+		}
+	}
 	if err != nil {
 		return fail(provider.StageUpload, err)
 	}

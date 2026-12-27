@@ -60,10 +60,16 @@ type PublishTask struct {
 // publishEvery paces upload progress events (state changes go out at once).
 const publishEvery = 250 * time.Millisecond
 
+const (
+	publishTaskTTL = 24 * time.Hour
+	publishMaxDone = 64
+)
+
 type publishTask struct {
 	PublishTask
-	cancel context.CancelFunc
-	sentAt time.Time
+	cancel   context.CancelFunc
+	sentAt   time.Time
+	finished time.Time
 }
 
 type publishTasks struct {
@@ -168,6 +174,7 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 // startPublish runs one publish in the background; one per project at a time.
 func (s *Server) startPublish(projectID int64, project provider.Project, pub provider.Publisher, req provider.PublishRequest) (PublishTask, bool) {
 	s.publishes.mu.Lock()
+	s.prunePublishesLocked(time.Now())
 	for _, t := range s.publishes.m {
 		if t.ProjectID == projectID && t.State == PublishRunning {
 			snap := t.PublishTask
@@ -208,8 +215,10 @@ func (s *Server) publishStep(t *publishTask, p provider.PublishProgress) {
 }
 
 func (s *Server) finishPublish(t *publishTask, res provider.PublishResult, err error, cancelled bool) {
+	now := time.Now()
 	s.publishes.mu.Lock()
-	t.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+	t.finished = now
+	t.FinishedAt = now.UTC().Format(time.RFC3339)
 	if res.UploadID != "" {
 		t.UploadID = res.UploadID
 	}
@@ -228,6 +237,7 @@ func (s *Server) finishPublish(t *publishTask, res provider.PublishResult, err e
 	default:
 		t.State, t.Error, t.ErrorCode = PublishFailed, err.Error(), "upload_failed"
 	}
+	s.prunePublishesLocked(now)
 	snap := t.PublishTask
 	s.publishes.mu.Unlock()
 	if err != nil {
@@ -236,6 +246,39 @@ func (s *Server) finishPublish(t *publishTask, res provider.PublishResult, err e
 		s.opts.Log.Info("api: published", "project", t.ProjectID, "version", t.Version, "upload", snap.UploadID)
 	}
 	s.Publish(EventPublishProgress, snap)
+}
+
+// prunePublishesLocked drops finished tasks past publishTaskTTL and caps
+// finished tasks at publishMaxDone (oldest first). s.publishes.mu held.
+func (s *Server) prunePublishesLocked(now time.Time) {
+	done := 0
+	for id, t := range s.publishes.m {
+		if t.State == PublishRunning {
+			continue
+		}
+		if !t.finished.IsZero() && now.Sub(t.finished) > publishTaskTTL {
+			delete(s.publishes.m, id)
+			continue
+		}
+		done++
+	}
+	for done > publishMaxDone {
+		var oldestID string
+		var oldestAt time.Time
+		for id, t := range s.publishes.m {
+			if t.State == PublishRunning {
+				continue
+			}
+			if oldestID == "" || t.finished.Before(oldestAt) {
+				oldestID, oldestAt = id, t.finished
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.publishes.m, oldestID)
+		done--
+	}
 }
 
 func (s *Server) handlePublishTask(w http.ResponseWriter, r *http.Request) {

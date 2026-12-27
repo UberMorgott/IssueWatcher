@@ -1,13 +1,16 @@
 package syncer
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/UberMorgott/issuewatcher/internal/provider"
 	"github.com/UberMorgott/issuewatcher/internal/provider/github"
 	"github.com/UberMorgott/issuewatcher/internal/provider/github/githubtest"
 	"github.com/UberMorgott/issuewatcher/internal/store"
@@ -256,5 +259,126 @@ func TestPollIntervalHeaderIsHonoured(t *testing.T) {
 	s.Step(t.Context())
 	if h := gh.Hits(); h.REST != 4 {
 		t.Fatalf("no check after X-Poll-Interval: %+v", h)
+	}
+}
+
+type fakePublicPoller struct {
+	mu       sync.Mutex
+	account  string
+	accErr   error
+	loggedIn bool
+	failProj string
+	errFor   map[string]error
+}
+
+func (f *fakePublicPoller) Platform() string                  { return "fake" }
+func (f *fakePublicPoller) Capabilities() provider.Capabilities { return provider.Capabilities{ListProjects: true, SyncItems: true} }
+func (f *fakePublicPoller) Scheduling() provider.Scheduling   { return provider.Scheduling{PollMinInterval: time.Minute} }
+func (f *fakePublicPoller) Account(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.account, f.accErr
+}
+func (f *fakePublicPoller) ListProjects(context.Context) ([]provider.Project, error) {
+	return []provider.Project{{ExternalID: "p1", Name: "p1"}, {ExternalID: "p2", Name: "p2"}}, nil
+}
+func (f *fakePublicPoller) SyncItems(context.Context, provider.Project, time.Time) ([]provider.Item, error) {
+	return nil, nil
+}
+func (f *fakePublicPoller) Reply(context.Context, string, string) (provider.Comment, error) {
+	return provider.Comment{}, nil
+}
+func (f *fakePublicPoller) DetectChanges(_ context.Context, pr provider.Project, _ *provider.PollState) (provider.Changes, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.errFor[pr.ExternalID]; e != nil {
+		return provider.Changes{Requests: 1}, e
+	}
+	if f.failProj == pr.ExternalID {
+		return provider.Changes{Requests: 1}, errors.New("transient project failure")
+	}
+	return provider.Changes{Requests: 1}, nil
+}
+func (f *fakePublicPoller) FetchChanged(context.Context, provider.Project, []int) ([]provider.Item, error) {
+	return nil, nil
+}
+func (f *fakePublicPoller) FullReconcile(context.Context, provider.Project, time.Time) ([]provider.Item, error) {
+	return nil, nil
+}
+func (f *fakePublicPoller) Login(context.Context) (provider.Login, error) { return provider.Login{}, nil }
+func (f *fakePublicPoller) LoginStatus(context.Context) (provider.Login, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return provider.Login{LoggedIn: f.loggedIn, Account: f.account}, nil
+}
+
+func TestCheckDueDoesNotClearReloginOnHadErrOrPublicPolling(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Now().UTC().Truncate(time.Second)
+	clk := &clock{t: now}
+	fp := &fakePublicPoller{account: "author", loggedIn: true, errFor: map[string]error{}}
+	plan := plan5()
+	plan.Reconcile = 24 * time.Hour // keep every Step below on checkDue, not full reconcile
+	s := New(Options{Store: store.New(db), Provider: fp, Log: slog.New(slog.DiscardHandler), Plan: plan, Now: clk.Now})
+	s.Step(t.Context()) // initial reconcile populates targets p1, p2
+
+	// Trigger Relogin during a change check (sets status.Relogin=true and checkErr=true).
+	fp.mu.Lock()
+	fp.loggedIn = false
+	fp.errFor["p1"] = provider.ErrRelogin
+	fp.mu.Unlock()
+	clk.Add(35 * time.Minute)
+	s.Step(t.Context())
+	if st := s.Status(); !st.Relogin {
+		t.Fatalf("want Relogin=true after ErrRelogin check: %+v", st)
+	}
+
+	// Case 1: hadErr=true (p1 succeeds, p2 fails transiently, stop=nil) — must NOT clear Relogin even if loggedIn=true.
+	fp.mu.Lock()
+	delete(fp.errFor, "p1")
+	fp.failProj = "p2"
+	fp.loggedIn = true
+	fp.mu.Unlock()
+	clk.Add(35 * time.Minute)
+	s.Step(t.Context())
+	if st := s.Status(); !st.Relogin {
+		t.Fatalf("hadErr=true cleared Relogin: %+v", st)
+	}
+
+	// Case 2: hadErr=false, public polling succeeds, Account() returns public author, but LoginStatus().LoggedIn=false — must NOT clear Relogin.
+	fp.mu.Lock()
+	fp.failProj = ""
+	fp.loggedIn = false
+	fp.mu.Unlock()
+	clk.Add(35 * time.Minute)
+	s.Step(t.Context())
+	if st := s.Status(); !st.Relogin {
+		t.Fatalf("public polling with loggedIn=false cleared Relogin: %+v", st)
+	}
+
+	// Case 3: hadErr=false, public polling succeeds, Account() returns ErrRelogin — must NOT clear Relogin.
+	fp.mu.Lock()
+	fp.loggedIn = true
+	fp.accErr = provider.ErrRelogin
+	fp.mu.Unlock()
+	clk.Add(35 * time.Minute)
+	s.Step(t.Context())
+	if st := s.Status(); !st.Relogin {
+		t.Fatalf("public polling with Account()=ErrRelogin cleared Relogin: %+v", st)
+	}
+
+	// Case 4: hadErr=false, Account() succeeds AND LoginStatus().LoggedIn=true — Relogin clears cleanly.
+	fp.mu.Lock()
+	fp.accErr = nil
+	fp.loggedIn = true
+	fp.mu.Unlock()
+	clk.Add(35 * time.Minute)
+	s.Step(t.Context())
+	if st := s.Status(); st.Relogin || st.LastError != "" {
+		t.Fatalf("verified auth recovery did not clear Relogin: %+v", st)
 	}
 }

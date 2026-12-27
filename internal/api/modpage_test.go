@@ -95,3 +95,18 @@ func TestModPageEndpoints(t *testing.T) {
 		t.Fatalf("unknown project: %d", code)
 	}
 }
+
+func TestRefuseAgentModPage(t *testing.T) {
+	fe := &fakeEditor{}
+	e, id := pageEnv(t, fe)
+	e.s.inAgentJob = func(uint32) bool { return true }
+	url := fmt.Sprintf("/api/projects/%d/page", id)
+	var sv provider.ModPageSave
+	if code := e.call(t, http.MethodPut, url, `{"version":"1.1","dryRun":true}`, &sv); code != http.StatusOK || !sv.DryRun {
+		t.Fatalf("dryRun from agent must succeed: %d %+v", code, sv)
+	}
+	var res apiErr
+	if code := e.callAny(t, http.MethodPut, url, `{"version":"1.1"}`, &res); code != http.StatusForbidden || res.Code != codeAgentCaller {
+		t.Fatalf("non-dryRun from agent: %d %+v", code, res)
+	}
+}

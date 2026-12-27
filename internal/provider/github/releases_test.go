@@ -86,8 +86,41 @@ func TestGetReleaseByTagErrors(t *testing.T) {
 		t.Fatal("bad repo id accepted")
 	}
 	gh.RevokeAccess()
+	gh.RevokeRefresh()
 	if _, found, err := p.GetReleaseByTag(t.Context(), "octo/app", "v1"); err == nil || found {
 		t.Fatalf("401: found %v err %v", found, err)
+	}
+}
+
+func TestUploadReleaseAsset401Retries(t *testing.T) {
+	gh := githubtest.New(t)
+	a := newAuth(t, gh)
+	signIn(t, gh, a)
+	p := NewProvider(a)
+	ctx := t.Context()
+
+	rel, err := p.CreateRelease(ctx, "octo/app", provider.NewRelease{TagName: "v2.0.0", Name: "v2.0.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("release-asset-payload")
+	path := filepath.Join(t.TempDir(), "mod.zip")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gh.RevokeAccess()
+	as, err := p.UploadReleaseAsset(ctx, rel, "mod.zip", path, "application/zip")
+	if err != nil || as.Size != int64(len(data)) {
+		t.Fatalf("upload after 401: %+v %v", as, err)
+	}
+	gh.Mu.Lock()
+	got := gh.Releases[0].Assets[0].Data
+	gh.Mu.Unlock()
+	if !bytes.Equal(got, data) {
+		t.Fatalf("uploaded body = %q, want %q", got, data)
+	}
+	if r, _ := gh.Counts(); r != 1 {
+		t.Fatalf("refreshes = %d, want 1", r)
 	}
 }
 

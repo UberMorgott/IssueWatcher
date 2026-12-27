@@ -2,9 +2,11 @@ package signin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -388,5 +390,348 @@ func TestRejectBlocksReCaptureUntilNewSession(t *testing.T) {
 	fb.signIn("fresh")
 	if l = waitDone(t, m); !l.LoggedIn || m.Jar().Value("sid") != "fresh" {
 		t.Fatalf("fresh session after window sign-in = %+v, sid=%q", l, m.Jar().Value("sid"))
+	}
+}
+
+type bounceBrowser struct {
+	*fakeBrowser
+	visitFn func(ctx context.Context, u string) error
+	visits  atomic.Int32
+}
+
+func (b *bounceBrowser) Visit(ctx context.Context, u string) error {
+	b.visits.Add(1)
+	if b.visitFn != nil {
+		return b.visitFn(ctx, u)
+	}
+	return nil
+}
+
+func TestRestoreTransientErrorDoesNotReject(t *testing.T) {
+	jar, err := websession.Open(filepath.Join(t.TempDir(), "p.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = jar.Replace([]websession.Cookie{{Name: "sid", Value: "good", Domain: ".example.com", Path: "/"}}, "UA", "Morgott", SourceWindow)
+	fb := &fakeBrowser{}
+	for _, terr := range []error{
+		websession.ErrChallenge,
+		browser.ErrChallenge,
+		context.DeadlineExceeded,
+		errors.New("temporary network outage"),
+		fmt.Errorf("%w: %w", provider.ErrNotSignedIn, websession.ErrChallenge),
+	} {
+		m := New(Spec{
+			Platform: "p", LoginURL: "https://www.example.com/login", Domains: []string{"example.com"},
+			Probe: func(context.Context, *websession.Jar) (string, error) { return "", terr },
+		}, jar, fb)
+		if err := m.Restore(t.Context()); err == nil {
+			t.Fatalf("transient %v: expected error", terr)
+		}
+		if !m.SignedIn() || !m.Status().LoggedIn {
+			t.Fatalf("transient %v poisoned session: signedIn=%v status=%+v", terr, m.SignedIn(), m.Status())
+		}
+	}
+}
+
+func TestRestoreSilentRefreshBounceAndDefinitiveReject(t *testing.T) {
+	jar, err := websession.Open(filepath.Join(t.TempDir(), "p.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = jar.Replace([]websession.Cookie{{Name: "sid", Value: "stale", Domain: ".example.com", Path: "/"}}, "UA", "Morgott", SourceWindow)
+	bb := &bounceBrowser{fakeBrowser: &fakeBrowser{}}
+	bb.signIn("stale")
+
+	// Transient error during bounce must NOT Reject.
+	bb.visitFn = func(context.Context, string) error { return browser.ErrChallenge }
+	m := New(Spec{
+		Platform: "p", LoginURL: "https://www.example.com/login", SilentRefreshURL: "https://www.example.com/sso",
+		Domains: []string{"example.com"}, Probe: probe,
+	}, jar, bb)
+	if err := m.Restore(t.Context()); !errors.Is(err, browser.ErrChallenge) {
+		t.Fatalf("bounce challenge err = %v", err)
+	}
+	if !m.SignedIn() || bb.visits.Load() != 1 {
+		t.Fatalf("transient bounce rejected session: signedIn=%v visits=%d", m.SignedIn(), bb.visits.Load())
+	}
+
+	// Successful bounce renews cookies silently.
+	bb.visitFn = func(_ context.Context, u string) error {
+		if u != "https://www.example.com/sso" {
+			t.Errorf("visited %q", u)
+		}
+		bb.signIn("fresh")
+		return nil
+	}
+	if err := m.Restore(t.Context()); err != nil {
+		t.Fatalf("bounce recover err = %v", err)
+	}
+	if !m.SignedIn() || m.Jar().Value("sid") != "fresh" || bb.count(&bb.opened) != 0 {
+		t.Fatalf("after bounce: signedIn=%v sid=%q opened=%d", m.SignedIn(), m.Jar().Value("sid"), bb.count(&bb.opened))
+	}
+
+	// Definitive unauthenticated after bounce rejects stored session.
+	_ = jar.Replace([]websession.Cookie{{Name: "sid", Value: "dead", Domain: ".example.com", Path: "/"}}, "UA", "Morgott", SourceWindow)
+	bb.signIn("dead")
+	bb.visitFn = func(context.Context, string) error { return nil }
+	if err := m.Restore(t.Context()); err != nil {
+		t.Fatalf("definitive unauth err = %v", err)
+	}
+	if m.SignedIn() || m.Status().LoggedIn {
+		t.Fatalf("still signed in after definitive unauth bounce: %+v", m.Status())
+	}
+}
+
+func TestRestoreSingleflightDeduplicatesConcurrentCalls(t *testing.T) {
+	jar, err := websession.Open(filepath.Join(t.TempDir(), "p.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = jar.Replace([]websession.Cookie{{Name: "sid", Value: "good", Domain: ".example.com", Path: "/"}}, "UA", "Morgott", SourceWindow)
+	gate := make(chan struct{})
+	started := make(chan struct{}, 2)
+	var probes atomic.Int32
+	m := New(Spec{
+		Platform: "p", LoginURL: "https://www.example.com/login", Domains: []string{"example.com"},
+		Probe: func(context.Context, *websession.Jar) (string, error) {
+			probes.Add(1)
+			started <- struct{}{}
+			<-gate
+			return "Morgott", nil
+		},
+	}, jar, &fakeBrowser{})
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range 2 {
+		wg.Go(func() { errs[i] = m.Restore(t.Context()) })
+	}
+	<-started
+	time.Sleep(25 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	if errs[0] != nil || errs[1] != nil || probes.Load() != 1 {
+		t.Fatalf("errs=%v probes=%d (want 1)", errs, probes.Load())
+	}
+}
+
+func TestSyncFromBrowserGuardrails(t *testing.T) {
+	t.Run("session cookie set", func(t *testing.T) {
+		m, fb := newManager(t)
+		m.spec.SessionCookie = "sid"
+		_ = m.Jar().Replace([]websession.Cookie{
+			{Name: "sid", Value: "good", Domain: ".example.com", Path: "/"},
+			{Name: "cf_clearance", Value: "old", Domain: ".example.com", Path: "/"},
+		}, "UA", "Morgott", SourceWindow)
+
+		// Auxiliary cookie rotation with same live session cookie succeeds.
+		m.syncFromBrowser([]browser.Cookie{
+			{Name: "sid", Value: "good", Domain: ".example.com", Path: "/", Session: true},
+			{Name: "cf_clearance", Value: "new", Domain: ".example.com", Path: "/", Session: true},
+		}, "UA")
+		if m.Jar().Value("cf_clearance") != "new" || m.Jar().Account() != "Morgott" {
+			t.Fatalf("auxiliary sync failed: cf=%q account=%q", m.Jar().Value("cf_clearance"), m.Jar().Account())
+		}
+
+		// Changed session token must NOT overwrite verified session with old account.
+		m.syncFromBrowser([]browser.Cookie{
+			{Name: "sid", Value: "other-user", Domain: ".example.com", Path: "/", Session: true},
+		}, "UA")
+		if m.Jar().Value("sid") != "good" || m.Jar().Account() != "Morgott" {
+			t.Fatalf("unverified session change overwrote jar: sid=%q account=%q", m.Jar().Value("sid"), m.Jar().Account())
+		}
+
+		// When rejected, syncFromBrowser must NEVER overwrite or clear rejected.
+		m.Reject()
+		m.syncFromBrowser([]browser.Cookie{
+			{Name: "sid", Value: "fresh", Domain: ".example.com", Path: "/", Session: true},
+			{Name: "cf_clearance", Value: "after-reject", Domain: ".example.com", Path: "/", Session: true},
+		}, "UA")
+		if m.SignedIn() || m.Jar().Value("sid") != "good" {
+			t.Fatalf("syncFromBrowser bypassed Reject: signedIn=%v sid=%q", m.SignedIn(), m.Jar().Value("sid"))
+		}
+		_ = fb
+	})
+
+	t.Run("no session cookie name", func(t *testing.T) {
+		m, _ := newManager(t)
+		_ = m.Jar().Replace([]websession.Cookie{
+			{Name: "auth", Value: "alice", Domain: ".example.com", Path: "/"},
+			{Name: "XSRF-TOKEN", Value: "x1", Domain: ".example.com", Path: "/"},
+		}, "UA", "Morgott", SourceWindow)
+
+		// Rotated XSRF token with identical auth cookies succeeds.
+		m.syncFromBrowser([]browser.Cookie{
+			{Name: "auth", Value: "alice", Domain: ".example.com", Path: "/", Session: true},
+			{Name: "XSRF-TOKEN", Value: "x2", Domain: ".example.com", Path: "/", Session: true},
+		}, "UA")
+		if m.Jar().Value("XSRF-TOKEN") != "x2" {
+			t.Fatalf("XSRF sync failed: %q", m.Jar().Value("XSRF-TOKEN"))
+		}
+
+		// Changed auth cookie must NOT overwrite jar.
+		m.syncFromBrowser([]browser.Cookie{
+			{Name: "auth", Value: "bob", Domain: ".example.com", Path: "/", Session: true},
+			{Name: "XSRF-TOKEN", Value: "x3", Domain: ".example.com", Path: "/", Session: true},
+		}, "UA")
+		if m.Jar().Value("auth") != "alice" {
+			t.Fatalf("auth cookie changed without probe: %q", m.Jar().Value("auth"))
+		}
+	})
+
+	t.Run("other non-auxiliary cookie changed alongside matching session cookie", func(t *testing.T) {
+		m, _ := newManager(t)
+		m.spec.SessionCookie = "nexusmods_session"
+		_ = m.Jar().Replace([]websession.Cookie{
+			{Name: "nexusmods_session", Value: "sess-1", Domain: ".nexusmods.com", Path: "/"},
+			{Name: "member_id", Value: "111", Domain: ".nexusmods.com", Path: "/"},
+			{Name: "cf_clearance", Value: "cf-1", Domain: ".nexusmods.com", Path: "/"},
+			{Name: "XSRF-TOKEN", Value: "xsrf-1", Domain: ".nexusmods.com", Path: "/"},
+		}, "UA", "Morgott", SourceWindow)
+
+		// Updating auxiliary cookies (cf_clearance, XSRF-TOKEN, csrftoken) with identical
+		// non-auxiliary cookies succeeds cleanly.
+		m.syncFromBrowser([]browser.Cookie{
+			{Name: "nexusmods_session", Value: "sess-1", Domain: ".nexusmods.com", Path: "/", Session: true},
+			{Name: "member_id", Value: "111", Domain: ".nexusmods.com", Path: "/", Session: true},
+			{Name: "cf_clearance", Value: "cf-2", Domain: ".nexusmods.com", Path: "/", Session: true},
+			{Name: "XSRF-TOKEN", Value: "xsrf-2", Domain: ".nexusmods.com", Path: "/", Session: true},
+			{Name: "csrftoken", Value: "csrf-1", Domain: ".nexusmods.com", Path: "/", Session: true},
+		}, "UA")
+		if m.Jar().Value("cf_clearance") != "cf-2" || m.Jar().Value("XSRF-TOKEN") != "xsrf-2" || m.Jar().Value("csrftoken") != "csrf-1" {
+			t.Fatalf("auxiliary update failed: cf=%q xsrf=%q csrf=%q",
+				m.Jar().Value("cf_clearance"), m.Jar().Value("XSRF-TOKEN"), m.Jar().Value("csrftoken"))
+		}
+
+		// Changing another non-auxiliary cookie (member_id) alongside the matching
+		// SessionCookie must NOT overwrite the verified jar without probing.
+		m.syncFromBrowser([]browser.Cookie{
+			{Name: "nexusmods_session", Value: "sess-1", Domain: ".nexusmods.com", Path: "/", Session: true},
+			{Name: "member_id", Value: "222", Domain: ".nexusmods.com", Path: "/", Session: true},
+			{Name: "cf_clearance", Value: "cf-3", Domain: ".nexusmods.com", Path: "/", Session: true},
+		}, "UA")
+		if m.Jar().Value("member_id") != "111" || m.Jar().Value("cf_clearance") != "cf-2" {
+			t.Fatalf("changed companion cookie overwrote jar: member_id=%q cf=%q",
+				m.Jar().Value("member_id"), m.Jar().Value("cf_clearance"))
+		}
+
+		// Adding a new non-auxiliary cookie (pass_hash) alongside matching SessionCookie is refused.
+		m.syncFromBrowser([]browser.Cookie{
+			{Name: "nexusmods_session", Value: "sess-1", Domain: ".nexusmods.com", Path: "/", Session: true},
+			{Name: "member_id", Value: "111", Domain: ".nexusmods.com", Path: "/", Session: true},
+			{Name: "pass_hash", Value: "other-hash", Domain: ".nexusmods.com", Path: "/", Session: true},
+			{Name: "cf_clearance", Value: "cf-4", Domain: ".nexusmods.com", Path: "/", Session: true},
+		}, "UA")
+		if m.Jar().Value("pass_hash") != "" || m.Jar().Value("cf_clearance") != "cf-2" {
+			t.Fatalf("added companion cookie overwrote jar: pass_hash=%q cf=%q",
+				m.Jar().Value("pass_hash"), m.Jar().Value("cf_clearance"))
+		}
+
+		// Removing a non-auxiliary cookie alongside matching SessionCookie is refused.
+		m.syncFromBrowser([]browser.Cookie{
+			{Name: "nexusmods_session", Value: "sess-1", Domain: ".nexusmods.com", Path: "/", Session: true},
+			{Name: "cf_clearance", Value: "cf-5", Domain: ".nexusmods.com", Path: "/", Session: true},
+		}, "UA")
+		if m.Jar().Value("member_id") != "111" || m.Jar().Value("cf_clearance") != "cf-2" {
+			t.Fatalf("removed companion cookie overwrote jar: member_id=%q cf=%q",
+				m.Jar().Value("member_id"), m.Jar().Value("cf_clearance"))
+		}
+	})
+}
+
+func TestLoginTransientBounceAndProbeErrorDoNotReject(t *testing.T) {
+	t.Run("transient visit error during interactive login", func(t *testing.T) {
+		jar, err := websession.Open(filepath.Join(t.TempDir(), "p.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = jar.Replace([]websession.Cookie{{Name: "sid", Value: "stale", Domain: ".example.com", Path: "/"}}, "UA", "Morgott", SourceWindow)
+		bb := &bounceBrowser{
+			fakeBrowser: &fakeBrowser{},
+			visitFn:     func(context.Context, string) error { return browser.ErrChallenge },
+		}
+		bb.signIn("stale")
+		m := New(Spec{
+			Platform: "p", LoginURL: "https://www.example.com/login", SilentRefreshURL: "https://www.example.com/sso",
+			Domains: []string{"example.com"}, Probe: probe, Interval: 5 * time.Millisecond, Timeout: time.Second,
+		}, jar, bb)
+		l, err := m.Login(t.Context())
+		if err != nil || !l.Window {
+			t.Fatalf("interactive login = %+v, %v (want sign-in window)", l, err)
+		}
+		m.Cancel()
+		if !m.SignedIn() {
+			t.Fatal("transient Visit error during interactive Login called Reject()")
+		}
+	})
+
+	t.Run("transient probe error after bounce during interactive login", func(t *testing.T) {
+		jar, err := websession.Open(filepath.Join(t.TempDir(), "p.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = jar.Replace([]websession.Cookie{{Name: "sid", Value: "stale", Domain: ".example.com", Path: "/"}}, "UA", "Morgott", SourceWindow)
+		bb := &bounceBrowser{
+			fakeBrowser: &fakeBrowser{},
+			visitFn:     func(context.Context, string) error { return nil },
+		}
+		bb.signIn("stale")
+		var calls atomic.Int32
+		m := New(Spec{
+			Platform: "p", LoginURL: "https://www.example.com/login", SilentRefreshURL: "https://www.example.com/sso",
+			Domains: []string{"example.com"}, Interval: 5 * time.Millisecond, Timeout: time.Second,
+			Probe: func(context.Context, *websession.Jar) (string, error) {
+				if calls.Add(1) == 1 {
+					return "", fmt.Errorf("%w: expired", provider.ErrNotSignedIn)
+				}
+				return "", errors.New("temporary network outage")
+			},
+		}, jar, bb)
+		l, err := m.Login(t.Context())
+		if err != nil || !l.Window {
+			t.Fatalf("interactive login = %+v, %v (want sign-in window)", l, err)
+		}
+		m.Cancel()
+		if !m.SignedIn() {
+			t.Fatal("transient post-bounce Probe error called Reject()")
+		}
+	})
+}
+
+func TestRestoreProbesSameTokenAfterSSOBounce(t *testing.T) {
+	jar, err := websession.Open(filepath.Join(t.TempDir(), "p.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = jar.Replace([]websession.Cookie{{Name: "sid", Value: "same-cookie", Domain: ".example.com", Path: "/"}}, "UA", "Morgott", SourceWindow)
+	var renewed atomic.Bool
+	var probes atomic.Int32
+	bb := &bounceBrowser{
+		fakeBrowser: &fakeBrowser{},
+		visitFn: func(context.Context, string) error {
+			// Server renews session server-side without changing the cookie value.
+			renewed.Store(true)
+			return nil
+		},
+	}
+	bb.signIn("same-cookie")
+	m := New(Spec{
+		Platform: "p", LoginURL: "https://www.example.com/login", SilentRefreshURL: "https://www.example.com/sso",
+		Domains: []string{"example.com"}, SessionCookie: "sid",
+		Probe: func(_ context.Context, j *websession.Jar) (string, error) {
+			probes.Add(1)
+			if j.Value("sid") == "same-cookie" && renewed.Load() {
+				return "Morgott", nil
+			}
+			return "", fmt.Errorf("%w: expired server-side", provider.ErrNotSignedIn)
+		},
+	}, jar, bb)
+	if err := m.Restore(t.Context()); err != nil {
+		t.Fatalf("restore after same-cookie SSO renewal err = %v", err)
+	}
+	if !m.SignedIn() || !m.Status().LoggedIn || probes.Load() != 2 || bb.visits.Load() != 1 {
+		t.Fatalf("after same-cookie SSO bounce: signedIn=%v status=%+v probes=%d visits=%d",
+			m.SignedIn(), m.Status(), probes.Load(), bb.visits.Load())
 	}
 }

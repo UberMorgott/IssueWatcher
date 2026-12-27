@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -60,13 +61,27 @@ type Options struct {
 	Start func(exe string, args []string) (*process, error)
 }
 
+type cookieSync struct {
+	origins []string
+	domains []string
+	fn      func([]Cookie, string)
+
+	mu            sync.Mutex
+	lastSyncedVer uint64
+}
+
 // Browser is one lazily started browser process for every platform.
 type Browser struct {
 	opts Options
 	// stopWait bounds each shutdown step (Browser.close, the exit wait).
 	stopWait time.Duration
+	// visitLoadWait bounds waiting for loadEventFired after domContentEventFired.
+	visitLoadWait time.Duration
+	// visitSettle is the post-load quiet window to let async JS OIDC/SSO redirects start.
+	visitSettle time.Duration
 
-	op sync.Mutex // one operation at a time (tabs, mode switches)
+	op      sync.Mutex    // one operation at a time (tabs, mode switches)
+	syncVer atomic.Uint64 // monotonic snapshot version assigned under b.op
 
 	mu          sync.Mutex // guards the fields below; never held across CDP calls
 	proc        *process
@@ -76,6 +91,7 @@ type Browser struct {
 	exe         Exe
 	ua          *uaOverride
 	tabs        map[string]*tab // origin → loaded tab
+	syncs       []*cookieSync
 	idle        *time.Timer
 	gen         int
 	closed      bool
@@ -108,7 +124,13 @@ func New(opts Options) *Browser {
 	if opts.Start == nil {
 		opts.Start = startBrowser
 	}
-	return &Browser{opts: opts, stopWait: 3 * time.Second, tabs: map[string]*tab{}}
+	return &Browser{
+		opts:          opts,
+		stopWait:      3 * time.Second,
+		visitLoadWait: 10 * time.Second,
+		visitSettle:   750 * time.Millisecond,
+		tabs:          map[string]*tab{},
+	}
 }
 
 // Running reports whether a browser process is up.
@@ -422,6 +444,135 @@ func (b *Browser) load(ctx context.Context, c *Conn, t *tab, page string) error 
 	case <-c.Done():
 		return c.Err()
 	}
+	return b.waitChallenge(ctx, c, t)
+}
+
+// loadVisit navigates t to page for SSO/OIDC bounces, waiting for loadEventFired
+// (bounded after domContentEventFired) plus a post-load settle window so async
+// JS redirects that start right after load finish before the tab closes.
+func (b *Browser) loadVisit(ctx context.Context, c *Conn, t *tab, page string) error {
+	if err := c.Call(ctx, t.session, "Page.enable", nil, nil); err != nil {
+		return err
+	}
+	evCh := make(chan Event, 64)
+	off := c.On(func(ev Event) {
+		if ev.Session != t.session {
+			return
+		}
+		switch ev.Method {
+		case "Page.domContentEventFired", "Page.loadEventFired",
+			"Page.frameStartedLoading", "Page.frameRequestedNavigation", "Page.frameNavigated":
+			select {
+			case evCh <- ev:
+			default:
+			}
+		}
+	})
+	defer off()
+	lctx, cancel := context.WithTimeout(ctx, b.opts.LoadTimeout)
+	defer cancel()
+	var nav struct {
+		FrameID   string `json:"frameId"`
+		ErrorText string `json:"errorText"`
+	}
+	if err := c.Call(lctx, t.session, "Page.navigate", map[string]any{"url": page}, &nav); err != nil {
+		return err
+	}
+	if nav.ErrorText != "" {
+		return fmt.Errorf("browser: load %s: %s", page, nav.ErrorText)
+	}
+	var (
+		state        = 0 // 0=navigating, 1=domReady (awaiting loadEventFired), 2=loaded (settling)
+		inFlightLoad bool
+		timer        *time.Timer
+		timerCh      <-chan time.Time
+	)
+	resetTimer := func(d time.Duration) {
+		if timer == nil {
+			timer = time.NewTimer(d)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(d)
+		}
+		timerCh = timer.C
+	}
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		timerCh = nil
+	}
+	defer stopTimer()
+
+	for {
+		select {
+		case ev := <-evCh:
+			switch ev.Method {
+			case "Page.loadEventFired":
+				inFlightLoad = false
+				state = 2
+				resetTimer(b.visitSettle)
+			case "Page.domContentEventFired":
+				if state == 0 {
+					state = 1
+					resetTimer(b.visitLoadWait)
+				}
+			case "Page.frameStartedLoading", "Page.frameRequestedNavigation", "Page.frameNavigated":
+				if state >= 1 && isMainFrameEvent(ev, nav.FrameID) {
+					inFlightLoad = true
+					state = 0
+					stopTimer()
+				}
+			}
+		case <-timerCh:
+			return b.waitChallenge(ctx, c, t)
+		case <-lctx.Done():
+			if state >= 1 && !inFlightLoad {
+				return b.waitChallenge(ctx, c, t)
+			}
+			return fmt.Errorf("browser: load %s: %w", page, lctx.Err())
+		case <-c.Done():
+			return c.Err()
+		}
+	}
+}
+
+func isMainFrameEvent(ev Event, rootFrameID string) bool {
+	if len(ev.Params) == 0 {
+		return true
+	}
+	if ev.Method == "Page.frameNavigated" {
+		var p struct {
+			Frame struct {
+				ID       string `json:"id"`
+				ParentID string `json:"parentId"`
+			} `json:"frame"`
+		}
+		if json.Unmarshal(ev.Params, &p) != nil || p.Frame.ParentID != "" {
+			return false
+		}
+		return rootFrameID == "" || p.Frame.ID == "" || p.Frame.ID == rootFrameID
+	}
+	var p struct {
+		FrameID string `json:"frameId"`
+	}
+	if json.Unmarshal(ev.Params, &p) != nil {
+		return false
+	}
+	return rootFrameID == "" || p.FrameID == "" || p.FrameID == rootFrameID
+}
+
+func (b *Browser) waitChallenge(ctx context.Context, c *Conn, t *tab) error {
 	deadline := time.Now().Add(b.opts.ChallengeWait)
 	for {
 		var title string
@@ -508,6 +659,113 @@ const fetchJS = `(async (a) => {
   return {status: r.status, url: r.url, contentType: r.headers.get("content-type") || "", body: await r.text()};
 })`
 
+// RegisterSync registers a callback invoked with the profile's live cookies
+// for domains after a successful Fetch or Visit on any of origins.
+func (b *Browser) RegisterSync(origins, domains []string, fn func([]Cookie, string)) {
+	b.mu.Lock()
+	b.syncs = append(b.syncs, &cookieSync{origins: origins, domains: domains, fn: fn})
+	b.mu.Unlock()
+}
+
+// collectSyncs snapshots live cookies for hooks matching origin while b.op is
+// held; the returned closures run after b.op is released and discard snapshots
+// older than the last delivered version for each handler.
+func (b *Browser) collectSyncs(ctx context.Context, c *Conn, origin string) []func() {
+	b.mu.Lock()
+	var matched []*cookieSync
+	for _, s := range b.syncs {
+		for _, o := range s.origins {
+			if strings.EqualFold(o, origin) {
+				matched = append(matched, s)
+				break
+			}
+		}
+	}
+	ua := ""
+	if b.ua != nil {
+		ua = b.ua.UserAgent
+	}
+	b.mu.Unlock()
+	if len(matched) == 0 {
+		return nil
+	}
+	ver := b.syncVer.Add(1)
+	out := make([]func(), 0, len(matched))
+	for _, s := range matched {
+		cks, err := cookiesOf(ctx, c, s.domains)
+		if err != nil || len(cks) == 0 {
+			continue
+		}
+		sync := s
+		out = append(out, func() {
+			sync.mu.Lock()
+			defer sync.mu.Unlock()
+			if ver <= sync.lastSyncedVer {
+				return
+			}
+			sync.lastSyncedVer = ver
+			sync.fn(cks, ua)
+		})
+	}
+	return out
+}
+
+// Visit loads u in a temporary tab of the persistent browser profile (headless
+// unless a visible window is already open) so SSO / remember-me cookies can
+// renew the session, then drops any cached tab on that origin.
+func (b *Browser) Visit(ctx context.Context, u string) error {
+	origin, err := b.allowed(u)
+	if err != nil {
+		return err
+	}
+	var hooks []func()
+	err = func() error {
+		b.op.Lock()
+		defer b.op.Unlock()
+		defer b.touch(ctx)
+		c, err := b.ensure(ctx, b.Headed())
+		if err != nil {
+			return err
+		}
+		b.mu.Lock()
+		ua, headed := b.ua, b.headed
+		b.mu.Unlock()
+		params := map[string]any{"url": "about:blank"}
+		if headed {
+			params["background"] = true
+		}
+		var created struct {
+			TargetID string `json:"targetId"`
+		}
+		if err := c.Call(ctx, "", "Target.createTarget", params, &created); err != nil {
+			return err
+		}
+		defer b.closeTarget(ctx, c, created.TargetID)
+		var att struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := c.Call(ctx, "", "Target.attachToTarget", map[string]any{"targetId": created.TargetID, "flatten": true}, &att); err != nil {
+			return err
+		}
+		t := &tab{target: created.TargetID, session: att.SessionID}
+		if ua != nil {
+			if err := c.Call(ctx, t.session, "Emulation.setUserAgentOverride", ua, nil); err != nil {
+				return err
+			}
+		}
+		if err := b.loadVisit(ctx, c, t, u); err != nil {
+			return err
+		}
+		b.dropTab(ctx, c, origin)
+		hooks = b.collectSyncs(ctx, c, origin)
+		return nil
+	}()
+	for _, fn := range hooks {
+		fn()
+	}
+	return err
+}
+
 // Fetch runs req inside a page of its origin (the browser's cookies, TLS and
 // Cloudflare clearance). Only allowed https origins; a redirect elsewhere
 // fails with ErrOrigin.
@@ -533,30 +791,43 @@ func (b *Browser) Fetch(ctx context.Context, req Request) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
-	b.op.Lock()
-	defer b.op.Unlock()
-	defer b.touch(ctx)
-	c, err := b.ensure(ctx, b.Headed())
-	if err != nil {
-		return Response{}, err
-	}
-	t, err := b.openTab(ctx, c, origin, page)
-	if err != nil {
-		return Response{}, err
-	}
-	var resp Response
-	if err := b.eval(ctx, c, t, fetchJS+"("+string(args)+")", &resp); err != nil {
-		b.dropTab(ctx, c, origin) // a crashed / navigated page is reloaded next time
-		return Response{}, err
-	}
-	if resp.URL != "" {
-		if o, err := b.allowed(resp.URL); err != nil || o != origin {
-			return Response{}, fmt.Errorf("%w: redirected to %s", ErrOrigin, resp.URL)
+	var (
+		resp  Response
+		hooks []func()
+	)
+	err = func() error {
+		b.op.Lock()
+		defer b.op.Unlock()
+		defer b.touch(ctx)
+		c, err := b.ensure(ctx, b.Headed())
+		if err != nil {
+			return err
 		}
+		t, err := b.openTab(ctx, c, origin, page)
+		if err != nil {
+			return err
+		}
+		if err := b.eval(ctx, c, t, fetchJS+"("+string(args)+")", &resp); err != nil {
+			b.dropTab(ctx, c, origin) // a crashed / navigated page is reloaded next time
+			return err
+		}
+		if resp.URL != "" {
+			if o, err := b.allowed(resp.URL); err != nil || o != origin {
+				return fmt.Errorf("%w: redirected to %s", ErrOrigin, resp.URL)
+			}
+		}
+		if resp.Status == 403 && challengeBody(resp.Body) {
+			b.dropTab(ctx, c, origin) // the clearance expired: the page is loaded (and checked) again
+			return ErrChallenge
+		}
+		hooks = b.collectSyncs(ctx, c, origin)
+		return nil
+	}()
+	for _, fn := range hooks {
+		fn()
 	}
-	if resp.Status == 403 && challengeBody(resp.Body) {
-		b.dropTab(ctx, c, origin) // the clearance expired: the page is loaded (and checked) again
-		return resp, ErrChallenge
+	if err != nil {
+		return resp, err
 	}
 	return resp, nil
 }

@@ -258,6 +258,25 @@ func (p *Provider) signIn(ctx context.Context, l *qrLogin, refresh string) (stri
 
 type webSession struct{ steamID, loginSecure, sessionID string }
 
+// isAuthRefusalEResult reports Steam EResult codes from jwt/finalizelogin that
+// explicitly refuse the refresh token (transient server/network/rate-limit
+// codes like Fail=2, Busy=10, Timeout=16, ServiceUnavailable=20,
+// RateLimitExceeded=84 must not mark the session expired).
+func isAuthRefusalEResult(code int) bool {
+	switch code {
+	case 5, // InvalidPassword
+		8,   // InvalidParam (invalid/revoked nonce)
+		12,  // Revoked
+		15,  // AccessDenied
+		21,  // NotLoggedOn
+		27,  // Expired
+		63,  // AccountLogonDenied
+		105: // ExpiredLoginAuthCode
+		return true
+	}
+	return false
+}
+
 // finalize exchanges a refresh token for steamcommunity.com cookies:
 // jwt/finalizelogin answers transfer targets, the community one sets
 // steamLoginSecure.
@@ -284,8 +303,14 @@ func (p *Provider) finalize(ctx context.Context, refresh string) (webSession, er
 	if a.Status != http.StatusOK || json.Unmarshal(a.Body, &r) != nil {
 		return webSession{}, fmt.Errorf("steam: finalizelogin: HTTP %d", a.Status)
 	}
-	if r.Error != 0 || r.SteamID == "" {
-		return webSession{}, fmt.Errorf("%w (finalizelogin error %d)", ErrRefreshExpired, r.Error)
+	if r.Error != 0 {
+		if isAuthRefusalEResult(r.Error) {
+			return webSession{}, fmt.Errorf("%w (finalizelogin error %d)", ErrRefreshExpired, r.Error)
+		}
+		return webSession{}, fmt.Errorf("steam: finalizelogin transient error %d", r.Error)
+	}
+	if r.SteamID == "" {
+		return webSession{}, errors.New("steam: finalizelogin: empty steamID")
 	}
 	if !steamID64Re.MatchString(r.SteamID) {
 		return webSession{}, fmt.Errorf("steam: finalizelogin: bad steamID %q", r.SteamID)
@@ -355,12 +380,15 @@ func (p *Provider) CheckSession(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if s.LoginSecure == "" || s.SessionID == "" {
+	if (s.LoginSecure == "" || s.SessionID == "") && s.RefreshToken == "" {
 		return fmt.Errorf("%w: not signed in to Steam", provider.ErrNotSignedIn)
 	}
 	s, err = p.ensureFresh(ctx, s)
 	if err != nil {
 		return err
+	}
+	if s.LoginSecure == "" || s.SessionID == "" {
+		return fmt.Errorf("%w: not signed in to Steam", provider.ErrNotSignedIn)
 	}
 	err = p.checkCookies(ctx, s.SteamID, s.LoginSecure, s.SessionID)
 	switch {
@@ -385,23 +413,45 @@ func (p *Provider) CheckSession(ctx context.Context) error {
 	return nil
 }
 
-// ensureFresh renews the web session when its access token is (nearly)
-// expired and a refresh token is stored.
-func (p *Provider) ensureFresh(ctx context.Context, s Settings) (Settings, error) {
+// needsRefresh reports whether s has a refresh token and its web session is
+// missing, unverified, expired or within refreshMargin of expiry.
+func (p *Provider) needsRefresh(s Settings) bool {
 	if s.RefreshToken == "" {
-		return s, nil
+		return false
 	}
-	if !s.SessionExpired && s.LoginSecure != "" {
-		if exp, ok := accessExpiry(s.LoginSecure); !ok || exp.After(p.opts.Now().Add(refreshMargin)) {
-			return s, nil
-		}
+	if s.SessionExpired || s.LoginSecure == "" || s.SessionID == "" || !s.Verified {
+		return true
+	}
+	exp, ok := accessExpiry(s.LoginSecure)
+	return ok && !exp.After(p.opts.Now().Add(refreshMargin))
+}
+
+// ensureFresh renews the web session when its access token is (nearly)
+// expired, missing or unverified and a refresh token is stored.
+func (p *Provider) ensureFresh(ctx context.Context, s Settings) (Settings, error) {
+	if !p.needsRefresh(s) {
+		return s, nil
 	}
 	return p.refresh(ctx, s)
 }
 
 // refresh gets new cookies from the refresh token; a refused token marks the
-// session expired (the user signs in again).
+// session expired (the user signs in again). Concurrent callers serialize and
+// reuse a renewal completed while they waited.
 func (p *Provider) refresh(ctx context.Context, seen Settings) (Settings, error) {
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	if cur, err := p.current(); err == nil {
+		if cur.RefreshToken != seen.RefreshToken {
+			return cur, errors.New("steam: account changed during the session renewal")
+		}
+		if cur.SessionExpired && !seen.SessionExpired {
+			return cur, ErrRefreshExpired
+		}
+		if cur.LoginSecure != seen.LoginSecure && !p.needsRefresh(cur) {
+			return cur, nil
+		}
+	}
 	sess, err := p.finalize(ctx, seen.RefreshToken)
 	if errors.Is(err, ErrRefreshExpired) {
 		p.setSession(seen, true)

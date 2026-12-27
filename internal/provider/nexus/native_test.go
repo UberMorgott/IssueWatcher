@@ -320,6 +320,20 @@ func TestNativeAccountFromSession(t *testing.T) {
 	}
 }
 
+func TestGraphQLPlainHTTP401IsNotSignedIn(t *testing.T) {
+	for _, body := range []string{"Unauthorized", `{"error":"unauthorized"}`} {
+		hc := &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Request: r,
+				Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		spec := SignInSpec(hc, nil)
+		jar := websession.Memory([]websession.Cookie{{Name: "nexusmods_session", Value: "x", Domain: "nexusmods.com", Path: "/", Secure: true}}, "")
+		if _, err := spec.Probe(t.Context(), jar); !errors.Is(err, provider.ErrNotSignedIn) {
+			t.Fatalf("body %q: err = %v, want ErrNotSignedIn", body, err)
+		}
+	}
+}
+
 func findItem(items []provider.Item, id string) *provider.Item {
 	for i := range items {
 		if items[i].ExternalID == id {

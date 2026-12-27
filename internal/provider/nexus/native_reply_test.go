@@ -266,10 +266,117 @@ func TestNativeReply401RejectsSessionButMissingTokenDoesNot(t *testing.T) {
 	rs.fakeSite.mu.Lock()
 	rs.fakeSite.comments[1] = strings.ReplaceAll(rs.fakeSite.comments[1], `data-csrf-token="tok123"`, "")
 	rs.fakeSite.mu.Unlock()
-	if _, err := p.Reply(context.Background(), "comment:windrose/147/500", "hello"); !errors.Is(err, provider.ErrRelogin) {
-		t.Fatalf("no token err = %v", err)
+	if _, err := p.Reply(context.Background(), "comment:windrose/147/500", "hello"); err == nil || errors.Is(err, provider.ErrRelogin) {
+		t.Fatalf("locked comments err = %v, want non-relogin error", err)
 	}
 	if st, err := p.LoginStatus(context.Background()); err != nil || !st.LoggedIn {
 		t.Fatalf("missing form token must not reject session: status = %+v, %v", st, err)
+	}
+}
+
+func TestNativeReplyLockedCommentsAndClosedBugNotRelogin(t *testing.T) {
+	// Valid session + closed bug (no reply token) → non-relogin error, session stays valid.
+	p, rs := newReplyNative(t, func(_ browser.Request, save func()) (browser.Response, error) { return ok1(save) })
+	rs.fakeSite.mu.Lock()
+	rs.fakeSite.bugPosts["900"] = strings.ReplaceAll(rs.fakeSite.bugPosts["900"], `data-csrf-token="bugtok"`, "")
+	rs.fakeSite.mu.Unlock()
+	if _, err := p.Reply(context.Background(), "bug:900", "hello"); err == nil || errors.Is(err, provider.ErrRelogin) {
+		t.Fatalf("closed bug err = %v, want non-relogin error", err)
+	}
+	if st, err := p.LoginStatus(context.Background()); err != nil || !st.LoggedIn {
+		t.Fatalf("closed bug must not reject session: status = %+v, %v", st, err)
+	}
+
+	// Expired session (Probe returns ErrNotSignedIn after account cached) + missing token → ErrRelogin and session rejected.
+	for _, itemID := range []string{"comment:windrose/147/500", "bug:900"} {
+		rs2 := &replySite{fakeSite: &fakeSite{t: t,
+			comments: map[int]string{1: strings.ReplaceAll(commentsHTML(nil), `data-csrf-token="tok123"`, "")},
+			bugPosts: map[string]string{"900": strings.ReplaceAll(bugHTML(nil), `data-csrf-token="bugtok"`, "")},
+		}}
+		srv, hc := gqlServer(t, nil)
+		jar, _ := websession.Open(filepath.Join(t.TempDir(), "nexus.json"))
+		_ = jar.Replace([]websession.Cookie{{Name: "nexusmods_session", Value: "x", Domain: ".nexusmods.com", Path: "/"}}, "UA", "UberMorgott", signin.SourceWindow)
+		expired := false
+		mgr := signin.New(signin.Spec{Platform: Platform, Probe: func(_ context.Context, j *websession.Jar) (string, error) {
+			if expired {
+				return "", provider.ErrNotSignedIn
+			}
+			return j.Account(), nil
+		}}, jar, nil)
+		p2 := New(Options{Native: &NativeOptions{Browser: rs2, HTTP: hc, GraphQL: srv.URL + "/v2/graphql", APIRouter: srv.URL + "/graphql", Session: mgr},
+			Author: func() string { return "UberMorgott" }, ReadBackWaits: []time.Duration{time.Millisecond}})
+		if _, err := p2.Account(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		expired = true
+		if _, err := p2.Reply(context.Background(), itemID, "hello"); !errors.Is(err, provider.ErrRelogin) {
+			t.Fatalf("%s expired session err = %v, want ErrRelogin", itemID, err)
+		}
+		if st, err := p2.LoginStatus(context.Background()); err != nil || st.LoggedIn {
+			t.Fatalf("%s expired session status = %+v, %v (want signed out)", itemID, st, err)
+		}
+	}
+}
+
+func TestNativeReply419TransientRestoreErrorNotRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		itemID string
+	}{
+		{"comment", "comment:windrose/147/500"},
+		{"bug", "bug:900"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rs := &replySite{fakeSite: &fakeSite{t: t,
+				comments: map[int]string{1: commentsHTML(nil)},
+				bugPosts: map[string]string{"900": bugHTML(nil)},
+			}}
+			rs.onPost = func(browser.Request) (browser.Response, error) {
+				return browser.Response{Status: 419, Body: "CSRF expired"}, nil
+			}
+			srv, hc := gqlServer(t, nil)
+			jar, _ := websession.Open(filepath.Join(t.TempDir(), "nexus.json"))
+			_ = jar.Replace([]websession.Cookie{{Name: "nexusmods_session", Value: "x", Domain: ".nexusmods.com", Path: "/"}}, "UA", "UberMorgott", signin.SourceWindow)
+			mgr := signin.New(signin.Spec{Platform: Platform, Probe: func(context.Context, *websession.Jar) (string, error) {
+				return "", browser.ErrChallenge
+			}}, jar, nil)
+			p := New(Options{Native: &NativeOptions{Browser: rs, HTTP: hc, GraphQL: srv.URL + "/v2/graphql", APIRouter: srv.URL + "/graphql", Session: mgr},
+				Author: func() string { return "UberMorgott" }, ReadBackWaits: []time.Duration{time.Millisecond}})
+			_, err := p.Reply(context.Background(), tc.itemID, "hello")
+			if !errors.Is(err, browser.ErrChallenge) || errors.Is(err, provider.ErrRelogin) {
+				t.Fatalf("err = %v, want browser.ErrChallenge (not ErrRelogin)", err)
+			}
+			if st, err := p.LoginStatus(context.Background()); err != nil || !st.LoggedIn {
+				t.Fatalf("transient 419 restore error rejected session: %+v, %v", st, err)
+			}
+		})
+	}
+}
+
+func TestNativeReply419RefreshesCSRFAndRetriesOnce(t *testing.T) {
+	calls := 0
+	var p *Provider
+	var rs *replySite
+	p, rs = newReplyNative(t, func(req browser.Request, save func()) (browser.Response, error) {
+		calls++
+		if calls == 1 {
+			// Refresh the page CSRF token for the retry.
+			rs.fakeSite.mu.Lock()
+			rs.fakeSite.comments[1] = strings.ReplaceAll(rs.fakeSite.comments[1], `data-csrf-token="tok123"`, `data-csrf-token="tok456"`)
+			rs.fakeSite.mu.Unlock()
+			return browser.Response{Status: 419, Body: "CSRF expired"}, nil
+		}
+		form, _ := url.ParseQuery(req.Body)
+		if form.Get("_token") != "tok456" {
+			t.Errorf("retry token = %q, want tok456", form.Get("_token"))
+		}
+		return ok1(save)
+	})
+	c, err := p.Reply(context.Background(), "comment:windrose/147/500", "after 419")
+	if err != nil || c.ExternalID != "600" || len(rs.posts) != 2 {
+		t.Fatalf("reply = %+v, %v, posts %d", c, err, len(rs.posts))
+	}
+	if st, err := p.LoginStatus(context.Background()); err != nil || !st.LoggedIn {
+		t.Fatalf("session rejected after recoverable 419: %+v, %v", st, err)
 	}
 }

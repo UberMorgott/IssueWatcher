@@ -3,11 +3,13 @@ package github
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -249,6 +251,95 @@ func TestLogoutDropsLateRefresh(t *testing.T) {
 	}
 }
 
+type holdRefreshAndSwitchUser struct {
+	next          http.RoundTripper
+	started       chan struct{}
+	release       chan struct{}
+	overrideLogin *atomic.Bool
+}
+
+func (h holdRefreshAndSwitchUser) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/login/oauth/access_token" && r.Body != nil {
+		raw, err := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		r.Body = io.NopCloser(strings.NewReader(string(raw)))
+		if strings.Contains(string(raw), "grant_type=refresh_token") {
+			h.started <- struct{}{}
+			<-h.release
+		}
+	}
+	if r.URL.Path == "/user" && h.overrideLogin.Load() {
+		body := `{"login":"account-b","avatar_url":"https://example.invalid/b.png"}`
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     http.Header{"Content-Type": {"application/json"}},
+		}, nil
+	}
+	return h.next.RoundTrip(r)
+}
+
+// Account B completing a new login while account A's refresh is in flight must
+// bump gen so account A's late refresh cannot overwrite account B's token.
+func TestNewLoginDropsInFlightRefreshFromPreviousAccount(t *testing.T) {
+	gh := githubtest.New(t)
+	a := newAuth(t, gh)
+	tokA := signIn(t, gh, a)
+
+	var overrideLogin atomic.Bool
+	h := holdRefreshAndSwitchUser{
+		next:          gh.Client().Transport,
+		started:       make(chan struct{}, 1),
+		release:       make(chan struct{}),
+		overrideLogin: &overrideLogin,
+	}
+	a.HTTP = &http.Client{Transport: h}
+	a.Now = func() time.Time { return time.Now().Add(8 * time.Hour) }
+
+	refreshDone := make(chan error, 1)
+	go func() {
+		_, err := a.AccessToken(t.Context())
+		refreshDone <- err
+	}()
+	<-h.started
+
+	overrideLogin.Store(true)
+	verifierB, challengeB := PKCE()
+	tokB, err := a.Exchange(t.Context(), gh.IssueCode(challengeB), verifierB, "http://127.0.0.1:4567"+CallbackPath)
+	if err != nil {
+		t.Fatalf("account B exchange: %v", err)
+	}
+	if tokB.Login != "account-b" || tokB.AccessToken == tokA.AccessToken {
+		t.Fatalf("account B token = %+v (A was %+v)", tokB, tokA)
+	}
+
+	close(h.release)
+	if err := <-refreshDone; !errors.Is(err, provider.ErrNotSignedIn) {
+		t.Fatalf("in-flight account A refresh err = %v, want ErrNotSignedIn", err)
+	}
+	if a.Login() != "account-b" {
+		t.Fatalf("login after late refresh = %q, want account-b", a.Login())
+	}
+	got, err := a.AccessToken(t.Context())
+	if err != nil || got != tokB.AccessToken {
+		t.Fatalf("active token = %q err %v, want account B %q", got, err, tokB.AccessToken)
+	}
+
+	reloaded := newAuth(t, gh)
+	reloaded.Dir = a.Dir
+	reloaded.Now = a.Now
+	if reloaded.Login() != "account-b" {
+		t.Fatalf("reloaded login = %q, want account-b", reloaded.Login())
+	}
+	if diskTok, err := reloaded.AccessToken(t.Context()); err != nil || diskTok != tokB.AccessToken {
+		t.Fatalf("reloaded token = %q err %v, want %q", diskTok, err, tokB.AccessToken)
+	}
+}
+
 func TestLogoutKeepsApp(t *testing.T) {
 	gh := githubtest.New(t)
 	a := newAuth(t, gh)
@@ -261,5 +352,85 @@ func TestLogoutKeepsApp(t *testing.T) {
 	}
 	if _, err := a.App(); err != nil {
 		t.Fatalf("app lost on logout: %v", err)
+	}
+}
+
+func TestIsPermanentRefreshError(t *testing.T) {
+	for _, code := range []string{
+		"bad_refresh_token", "invalid_grant", "incorrect_client_credentials",
+		"unauthorized_client", "access_denied",
+	} {
+		if !isPermanentRefreshError(&OAuthError{Code: code}) {
+			t.Errorf("oauth code %q: want permanent", code)
+		}
+	}
+	for _, code := range []string{"temporarily_unavailable", "server_error", "slow_down", "unknown_transient"} {
+		if isPermanentRefreshError(&OAuthError{Code: code}) {
+			t.Errorf("oauth code %q: must NOT be permanent", code)
+		}
+	}
+	if !isPermanentRefreshError(&statusError{code: http.StatusBadRequest, msg: "bad_refresh_token"}) {
+		t.Error("non-transient 400: want permanent")
+	}
+	if !isPermanentRefreshError(&statusError{code: http.StatusUnauthorized, msg: "unauthorized"}) {
+		t.Error("non-transient 401: want permanent")
+	}
+	if isPermanentRefreshError(&statusError{code: http.StatusBadRequest, msg: `{"error":"temporarily_unavailable"}`}) {
+		t.Error("transient 400 temporarily_unavailable: must NOT be permanent")
+	}
+	if isPermanentRefreshError(&statusError{code: http.StatusServiceUnavailable, msg: "503"}) {
+		t.Error("503: must NOT be permanent")
+	}
+}
+
+type oauthErrorOnce struct {
+	next   http.RoundTripper
+	code   string
+	failed bool
+}
+
+func (o *oauthErrorOnce) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/login/oauth/access_token" && !o.failed {
+		o.failed = true
+		body := `{"error":"` + o.code + `","error_description":"try again"}`
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Body:       &stringReadCloser{strings.NewReader(body)},
+			Header:     http.Header{"Content-Type": {"application/json"}},
+		}, nil
+	}
+	return o.next.RoundTrip(r)
+}
+
+type stringReadCloser struct{ *strings.Reader }
+
+func (stringReadCloser) Close() error { return nil }
+
+func TestTransientOAuthRefreshErrorKeepsToken(t *testing.T) {
+	for _, code := range []string{"temporarily_unavailable", "server_error"} {
+		t.Run(code, func(t *testing.T) {
+			gh := githubtest.New(t)
+			a := newAuth(t, gh)
+			signIn(t, gh, a)
+			a.HTTP = &http.Client{Transport: &oauthErrorOnce{next: gh.Client().Transport, code: code}}
+			a.Now = func() time.Time { return time.Now().Add(8 * time.Hour) }
+
+			_, err := a.AccessToken(t.Context())
+			var oe *OAuthError
+			if !errors.As(err, &oe) || oe.Code != code {
+				t.Fatalf("err = %v, want OAuthError(%s)", err, code)
+			}
+			if errors.Is(err, provider.ErrNotSignedIn) || errors.Is(err, provider.ErrRelogin) {
+				t.Fatalf("transient oauth error %s triggered sign-out: %v", code, err)
+			}
+			if a.Login() != githubtest.Login {
+				t.Fatalf("transient oauth error %s wiped login", code)
+			}
+			// Subsequent refresh succeeds with the preserved refresh token.
+			if got, err := a.AccessToken(t.Context()); err != nil || got == "" {
+				t.Fatalf("recovery after %s: %q %v", code, got, err)
+			}
+		})
 	}
 }

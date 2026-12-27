@@ -61,6 +61,9 @@ func (p *Provider) Reply(ctx context.Context, itemExternalID, body string) (prov
 	if !ok || !threadHrefRe.MatchString("/discussion/"+id) {
 		return provider.Comment{}, fmt.Errorf("factorio: bad item id %q", itemExternalID)
 	}
+	if p.opts.Session != nil && !p.opts.Session.SignedIn() {
+		p.restore(ctx)
+	}
 	jar := p.jar()
 	if jar == nil || jar.Empty() {
 		return provider.Comment{}, fmt.Errorf("%w: factorio: not signed in (Settings › Платформы › Подключить)", provider.ErrNotSignedIn)
@@ -68,6 +71,13 @@ func (p *Provider) Reply(ctx context.Context, itemExternalID, body string) (prov
 	account := jar.Account()
 	if account == "" {
 		a, err := p.whoAmI(ctx, jar)
+		if errors.Is(err, provider.ErrNotSignedIn) && p.opts.Session != nil {
+			p.restore(ctx)
+			jar = p.jar()
+			if jar != nil {
+				a, err = p.whoAmI(ctx, jar)
+			}
+		}
 		if err != nil {
 			return provider.Comment{}, err
 		}
@@ -85,6 +95,15 @@ func (p *Provider) Reply(ctx context.Context, itemExternalID, body string) (prov
 	page, err := p.get(ctx, path, jar)
 	if err != nil {
 		return provider.Comment{}, fmt.Errorf("factorio: read thread before reply: %w", err)
+	}
+	if signedInUser(page) == "" && p.opts.Session != nil {
+		p.restore(ctx)
+		if jar2 := p.jar(); jar2 != nil && !jar2.Empty() {
+			jar = jar2
+			if page2, err2 := p.get(ctx, path, jar); err2 == nil {
+				page = page2
+			}
+		}
 	}
 	if signedInUser(page) == "" {
 		return provider.Comment{}, fmt.Errorf("%w: factorio: the stored session is signed out", provider.ErrRelogin)

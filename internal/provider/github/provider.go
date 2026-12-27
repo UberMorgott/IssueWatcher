@@ -5,15 +5,24 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/UberMorgott/issuewatcher/internal/provider"
 )
 
+const writeCacheTTL = 5 * time.Minute
+
 // Provider implements provider.Provider for github.com.
 type Provider struct {
 	auth *Auth
 	c    *client
+
+	writeMu    sync.Mutex
+	writeRepos map[string]bool // lower(owner/repo) reachable via app installations
+	writeAt    time.Time
+	writeGen   uint64
+	writeLogin string
 }
 
 var _ provider.Provider = (*Provider)(nil)
@@ -53,6 +62,11 @@ func (p *Provider) LocalAccount() (string, bool) {
 
 // ListProjects returns every repo the user reaches through the app's installations.
 func (p *Provider) ListProjects(ctx context.Context) ([]provider.Project, error) {
+	return p.listProjects(ctx, minRemaining)
+}
+
+func (p *Provider) listProjects(ctx context.Context, reserve int) ([]provider.Project, error) {
+	gen, login := p.auth.authState()
 	var installs []int64
 	for page := 1; ; page++ {
 		var out struct {
@@ -61,7 +75,7 @@ func (p *Provider) ListProjects(ctx context.Context) ([]provider.Project, error)
 			} `json:"installations"`
 		}
 		u := fmt.Sprintf("%s/user/installations?per_page=100&page=%d", p.auth.APIURL, page)
-		if err := p.c.do(ctx, http.MethodGet, u, nil, &out, minRemaining); err != nil {
+		if err := p.c.do(ctx, http.MethodGet, u, nil, &out, reserve); err != nil {
 			return nil, err
 		}
 		for _, in := range out.Installations {
@@ -82,7 +96,7 @@ func (p *Provider) ListProjects(ctx context.Context) ([]provider.Project, error)
 				} `json:"repositories"`
 			}
 			u := fmt.Sprintf("%s/user/installations/%d/repositories?per_page=100&page=%d", p.auth.APIURL, id, page)
-			if err := p.c.do(ctx, http.MethodGet, u, nil, &out, minRemaining); err != nil {
+			if err := p.c.do(ctx, http.MethodGet, u, nil, &out, reserve); err != nil {
 				return nil, err
 			}
 			for _, r := range out.Repositories {
@@ -96,7 +110,49 @@ func (p *Provider) ListProjects(ctx context.Context) ([]provider.Project, error)
 			}
 		}
 	}
+	nowGen, nowLogin := p.auth.authState()
+	if nowGen == gen && nowLogin == login {
+		repos := make(map[string]bool, len(projects))
+		for _, pr := range projects {
+			repos[strings.ToLower(pr.ExternalID)] = true
+		}
+		p.writeMu.Lock()
+		p.writeRepos, p.writeAt, p.writeGen, p.writeLogin = repos, p.auth.Now(), nowGen, nowLogin
+		p.writeMu.Unlock()
+	}
 	return projects, nil
+}
+
+// CanWriteProject reports whether the GitHub App is installed on project
+// (case-insensitive owner/repo). App user tokens can read public third-party
+// repos, but GitHub rejects mutations unless the app is installed there.
+func (p *Provider) CanWriteProject(ctx context.Context, project string) (bool, error) {
+	key := strings.ToLower(strings.TrimSpace(project))
+	if key == "" {
+		return false, nil
+	}
+	now := p.auth.Now()
+	gen, login := p.auth.authState()
+	p.writeMu.Lock()
+	if p.writeRepos != nil && p.writeGen == gen && p.writeLogin == login {
+		if age := now.Sub(p.writeAt); age >= 0 && age < writeCacheTTL {
+			ok := p.writeRepos[key]
+			p.writeMu.Unlock()
+			return ok, nil
+		}
+	}
+	p.writeMu.Unlock()
+
+	projects, err := p.listProjects(ctx, 0)
+	if err != nil {
+		return false, err
+	}
+	for _, pr := range projects {
+		if strings.EqualFold(pr.ExternalID, key) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 const commentFields = `pageInfo { hasNextPage endCursor }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/UberMorgott/issuewatcher/internal/provider"
 	"github.com/UberMorgott/issuewatcher/internal/store"
@@ -202,5 +203,27 @@ func TestPublishCancel(t *testing.T) {
 	})
 	if cur.State != PublishCancelled || cur.ErrorCode != "cancelled" {
 		t.Fatalf("cancelled %+v", cur)
+	}
+}
+
+func TestPublishPrunesCompletedTasks(t *testing.T) {
+	e, _ := publishEnv(t, &fakePublisher{})
+	now := time.Now()
+	e.s.publishes.mu.Lock()
+	e.s.publishes.m["running"] = &publishTask{PublishTask: PublishTask{ID: "running", State: PublishRunning}}
+	e.s.publishes.m["expired"] = &publishTask{PublishTask: PublishTask{ID: "expired", State: PublishDone}, finished: now.Add(-publishTaskTTL - time.Minute)}
+	for i := range publishMaxDone + 10 {
+		id := fmt.Sprintf("done-%03d", i)
+		e.s.publishes.m[id] = &publishTask{PublishTask: PublishTask{ID: id, State: PublishDone}, finished: now.Add(-time.Duration(publishMaxDone+10-i) * time.Second)}
+	}
+	e.s.prunePublishesLocked(now)
+	_, hasRunning := e.s.publishes.m["running"]
+	_, hasExpired := e.s.publishes.m["expired"]
+	_, hasOldest := e.s.publishes.m["done-000"]
+	_, hasNewest := e.s.publishes.m[fmt.Sprintf("done-%03d", publishMaxDone+9)]
+	total := len(e.s.publishes.m)
+	e.s.publishes.mu.Unlock()
+	if !hasRunning || hasExpired || hasOldest || !hasNewest || total != publishMaxDone+1 {
+		t.Fatalf("prune: total=%d running=%v expired=%v oldest=%v newest=%v", total, hasRunning, hasExpired, hasOldest, hasNewest)
 	}
 }

@@ -57,7 +57,8 @@ type Options struct {
 type Provider struct {
 	opts Options
 
-	save     sync.Mutex // serialises settings writes (Save, the session flag): read-apply-write-swap is one step
+	refreshMu sync.Mutex // serialises web-session renewals from the refresh token
+	save      sync.Mutex // serialises settings writes (Save, the session flag): read-apply-write-swap is one step
 	mu       sync.Mutex
 	settings Settings
 	loaded   bool
@@ -107,14 +108,16 @@ func New(opts Options) *Provider {
 // Platform implements provider.Provider.
 func (p *Provider) Platform() string { return Platform }
 
-// Capabilities implements provider.Provider. Reply is on only while the
-// stored web session has passed a check (QR sign-in, «Проверить» or a post)
-// and Steam has not refused it since.
+// Capabilities implements provider.Provider. Reply is on while the stored web
+// session is verified (or has a non-expired QR refresh token that withSession
+// can renew transparently) and Steam has not refused it since.
 func (p *Provider) Capabilities() provider.Capabilities {
 	s, _ := p.current()
+	canReply := s.SteamID != "" && !s.SessionExpired &&
+		((s.LoginSecure != "" && s.SessionID != "" && s.Verified) || s.RefreshToken != "")
 	return provider.Capabilities{
 		ListProjects: true, SyncItems: true, ListComments: true,
-		Reply: s.LoginSecure != "" && s.SessionID != "" && s.Verified && !s.SessionExpired,
+		Reply: canReply,
 		Auth:  provider.AuthCookieSession, Kinds: []string{"comment"},
 		MaxReply: MaxReply,
 	}
@@ -174,13 +177,20 @@ func (p *Provider) Save(u Update) (Status, error) {
 }
 
 // Account implements provider.Provider: the SteamID64, ErrNotSignedIn until set.
-func (p *Provider) Account(context.Context) (string, error) {
+// When a non-expired QR refresh token is stored and the web session is stale,
+// unverified or near expiry, it proactively renews the web session (best-effort).
+func (p *Provider) Account(ctx context.Context) (string, error) {
 	s, err := p.current()
 	if err != nil {
 		return "", err
 	}
 	if s.SteamID == "" {
 		return "", provider.ErrNotSignedIn
+	}
+	if s.RefreshToken != "" && !s.SessionExpired && p.needsRefresh(s) {
+		if _, rerr := p.ensureFresh(ctx, s); rerr != nil {
+			p.opts.Log.Debug("steam: proactive session renewal failed", "err", rerr)
+		}
 	}
 	return s.SteamID, nil
 }

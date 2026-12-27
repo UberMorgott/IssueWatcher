@@ -278,6 +278,7 @@ func (s *Syncer) checkDue(ctx context.Context, now time.Time) {
 		events  []store.Event
 		changed int
 		stop    error
+		hadErr  bool
 	)
 	c0 := s.opts.Store.Changes()
 	for r := range results {
@@ -289,8 +290,9 @@ func (s *Syncer) checkDue(ctx context.Context, now time.Time) {
 		}
 		s.noteChecks(r.ch.Requests, r.ch.NotModified)
 		if r.err != nil {
+			hadErr = true
 			var rl *provider.RateLimitError
-			if errors.As(r.err, &rl) || errors.Is(r.err, provider.ErrNotSignedIn) {
+			if errors.As(r.err, &rl) || errors.Is(r.err, provider.ErrNotSignedIn) || errors.Is(r.err, provider.ErrRelogin) {
 				stop = r.err
 			} else {
 				s.opts.Log.Warn("sync: change check failed", "project", t.ExternalID, "err", r.err)
@@ -335,13 +337,24 @@ func (s *Syncer) checkDue(ctx context.Context, now time.Time) {
 	}
 	s.mu.Lock()
 	s.status.LastCheck = now.UTC().Format(time.RFC3339)
-	if stop == nil && s.checkErr { // a transient check failure (rate limit) is over: don't wait for the next reconcile
+	if stop == nil && !hadErr && s.checkErr && !s.status.Relogin { // a transient check failure is over: don't wait for the next reconcile
 		s.status.LastError, s.checkErr = "", false
 	}
+	checkRelogin := stop == nil && !hadErr && s.status.Relogin
 	s.mu.Unlock()
+	if checkRelogin && s.authRecovered(ctx) {
+		s.mu.Lock()
+		if s.status.Relogin {
+			s.status.LastError, s.status.Relogin, s.checkErr = "", false, false
+		}
+		s.mu.Unlock()
+	}
 	if stop != nil {
 		s.afterError(stop, now)
-		s.update(func(st *Status) { st.LastError = stop.Error() })
+		s.update(func(st *Status) {
+			st.LastError = stop.Error()
+			st.Relogin = errors.Is(stop, provider.ErrRelogin)
+		})
 		s.mu.Lock()
 		s.checkErr = true
 		s.mu.Unlock()
@@ -406,4 +419,17 @@ func (s *Syncer) noteChecks(requests, notModified int) {
 	s.checks += requests
 	s.notModified += notModified
 	s.mu.Unlock()
+}
+
+// authRecovered reports whether the provider currently has a verified
+// authenticated session (public polling succeeding does not prove auth recovered).
+func (s *Syncer) authRecovered(ctx context.Context) bool {
+	if _, err := s.opts.Provider.Account(ctx); err != nil {
+		return false
+	}
+	if lg, ok := s.opts.Provider.(provider.Loginer); ok {
+		l, err := lg.LoginStatus(ctx)
+		return err == nil && l.LoggedIn
+	}
+	return true
 }

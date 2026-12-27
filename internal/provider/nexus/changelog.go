@@ -79,7 +79,7 @@ type changelogTarget struct {
 }
 
 func (n *native) changelogTarget(ctx context.Context, externalID string) (changelogTarget, error) {
-	if err := n.signedIn(); err != nil {
+	if err := n.ensureSignedIn(ctx); err != nil {
 		return changelogTarget{}, err
 	}
 	game, mod, err := parseProject(externalID)

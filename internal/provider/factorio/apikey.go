@@ -13,7 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/UberMorgott/issuewatcher/internal/browser"
 	"github.com/UberMorgott/issuewatcher/internal/secret"
+	"github.com/UberMorgott/issuewatcher/internal/signin"
 	"github.com/UberMorgott/issuewatcher/internal/websession"
 )
 
@@ -178,6 +180,30 @@ func parseCreatedKey(body string) (string, error) {
 		return "", errors.New("factorio: create-api-key: the answer shows no key")
 	}
 	return html.UnescapeString(m[1]), nil
+}
+
+// CreateFromSession creates an API key using session, silently restoring the
+// session first when missing/expired or when factorio.com redirects to /login.
+func (k *Keys) CreateFromSession(ctx context.Context, session *signin.Manager) (KeyStatus, error) {
+	if session == nil {
+		return k.Create(ctx, nil)
+	}
+	if !session.SignedIn() {
+		if rerr := session.Restore(ctx); rerr != nil && (!errors.Is(rerr, browser.ErrNoBrowser) || session.SignedIn()) {
+			return KeyStatus{}, rerr
+		}
+	}
+	st, err := k.Create(ctx, session.Jar())
+	if errors.Is(err, ErrNoAPIKey) {
+		if rerr := session.Restore(ctx); rerr != nil {
+			if !errors.Is(rerr, browser.ErrNoBrowser) || session.SignedIn() {
+				return KeyStatus{}, rerr
+			}
+		} else if session.SignedIn() {
+			return k.Create(ctx, session.Jar())
+		}
+	}
+	return st, err
 }
 
 // Create makes a key with the UploadUsage usage on factorio.com with the

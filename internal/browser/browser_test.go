@@ -28,6 +28,7 @@ type fakeChrome struct {
 	pages      []string // Target.getTargets: page target ids
 	focus      func() (bool, bool)
 	navError   string
+	onNav      func(sessionID string, send func(any)) // optional custom Page.navigate events
 }
 
 func (f *fakeChrome) start(_ string, args []string) (*process, error) {
@@ -88,7 +89,15 @@ func (f *fakeChrome) serve(r io.Reader, w *io.PipeWriter, exited chan struct{}) 
 			}
 		case "Page.navigate":
 			send(map[string]any{"id": m.ID, "sessionId": m.SessionID, "result": map[string]string{"frameId": "F", "errorText": f.navError}})
-			send(map[string]any{"method": "Page.domContentEventFired", "sessionId": m.SessionID, "params": map[string]any{}})
+			f.mu.Lock()
+			onNav := f.onNav
+			f.mu.Unlock()
+			if onNav != nil {
+				go onNav(m.SessionID, send)
+			} else {
+				send(map[string]any{"method": "Page.domContentEventFired", "sessionId": m.SessionID, "params": map[string]any{}})
+				send(map[string]any{"method": "Page.loadEventFired", "sessionId": m.SessionID, "params": map[string]any{}})
+			}
 			continue
 		case "Runtime.evaluate":
 			var p struct {
@@ -136,6 +145,8 @@ func newFake(t *testing.T) (*fakeChrome, *Browser) {
 	f := &fakeChrome{title: "Mod page", fetch: func(u string) Response { return Response{Status: 200, URL: u, Body: "ok"} }}
 	b := New(Options{Dir: t.TempDir(), Origins: []string{"https://www.example.com"}, Start: f.start,
 		Find: func() (Exe, error) { return Exe{Path: "chrome.exe", Name: "Fake"}, nil }, ChallengeWait: 50 * time.Millisecond})
+	b.visitLoadWait = 80 * time.Millisecond
+	b.visitSettle = 20 * time.Millisecond
 	t.Cleanup(b.Close)
 	return f, b
 }
@@ -431,4 +442,125 @@ func (f *fakeChrome) setFetch(fn func(string) Response) {
 	f.mu.Lock()
 	f.fetch = fn
 	f.mu.Unlock()
+}
+
+func TestFetchAndVisitSyncCookies(t *testing.T) {
+	f, b := newFake(t)
+	f.mu.Lock()
+	f.cookies = []Cookie{{Name: "sid", Value: "live", Domain: ".example.com", Path: "/"}}
+	f.mu.Unlock()
+	f.setFetch(func(u string) Response { return Response{Status: 200, URL: u, Body: "ok"} })
+
+	var (
+		mu   sync.Mutex
+		seen [][]Cookie
+	)
+	b.RegisterSync([]string{"https://www.example.com"}, []string{"example.com"}, func(cks []Cookie, _ string) {
+		mu.Lock()
+		seen = append(seen, cks)
+		mu.Unlock()
+	})
+	if _, err := b.Fetch(t.Context(), Request{URL: "https://www.example.com/a"}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.cookies = []Cookie{{Name: "sid", Value: "refreshed", Domain: ".example.com", Path: "/"}}
+	f.mu.Unlock()
+	if err := b.Visit(t.Context(), "https://www.example.com/sso"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 || seen[0][0].Value != "live" || seen[1][0].Value != "refreshed" {
+		t.Fatalf("synced cookies = %+v", seen)
+	}
+}
+
+func TestCookieSyncDropsStaleOutOfOrderSnapshot(t *testing.T) {
+	f, b := newFake(t)
+	if _, err := b.Fetch(t.Context(), Request{URL: "https://www.example.com/init"}); err != nil {
+		t.Fatal(err)
+	}
+	var (
+		mu      sync.Mutex
+		applied []string
+	)
+	b.RegisterSync([]string{"https://www.example.com"}, []string{"example.com"}, func(cks []Cookie, _ string) {
+		mu.Lock()
+		applied = append(applied, cks[0].Value)
+		mu.Unlock()
+	})
+
+	b.op.Lock()
+	f.mu.Lock()
+	f.cookies = []Cookie{{Name: "sid", Value: "older", Domain: ".example.com", Path: "/"}}
+	f.mu.Unlock()
+	hooksOlder := b.collectSyncs(t.Context(), b.conn, "https://www.example.com")
+
+	f.mu.Lock()
+	f.cookies = []Cookie{{Name: "sid", Value: "newer", Domain: ".example.com", Path: "/"}}
+	f.mu.Unlock()
+	hooksNewer := b.collectSyncs(t.Context(), b.conn, "https://www.example.com")
+	b.op.Unlock()
+
+	// Deliver newer first, then older: older must be dropped.
+	for _, fn := range hooksNewer {
+		fn()
+	}
+	for _, fn := range hooksOlder {
+		fn()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(applied) != 1 || applied[0] != "newer" {
+		t.Fatalf("applied snapshots = %v, want [newer]", applied)
+	}
+}
+
+func TestVisitWaitsForLoadAndJSRedirectSettle(t *testing.T) {
+	f, b := newFake(t)
+	b.visitLoadWait = 200 * time.Millisecond
+	b.visitSettle = 60 * time.Millisecond
+
+	f.mu.Lock()
+	f.cookies = []Cookie{{Name: "sid", Value: "before-redirect", Domain: ".example.com", Path: "/"}}
+	f.onNav = func(sessionID string, send func(any)) {
+		// Initial page fires DOMContentLoaded first, then loadEventFired later.
+		send(map[string]any{"method": "Page.domContentEventFired", "sessionId": sessionID, "params": map[string]any{}})
+		time.Sleep(25 * time.Millisecond)
+		send(map[string]any{"method": "Page.loadEventFired", "sessionId": sessionID, "params": map[string]any{}})
+		// Subframe navigation should not derail settle, while main-frame JS redirect MUST be awaited.
+		time.Sleep(15 * time.Millisecond)
+		send(map[string]any{"method": "Page.frameStartedLoading", "sessionId": sessionID, "params": map[string]any{"frameId": "SUB"}})
+		send(map[string]any{"method": "Page.frameStartedLoading", "sessionId": sessionID, "params": map[string]any{"frameId": "F"}})
+		time.Sleep(35 * time.Millisecond)
+		f.mu.Lock()
+		f.cookies = []Cookie{{Name: "sid", Value: "after-js-redirect", Domain: ".example.com", Path: "/"}}
+		f.mu.Unlock()
+		send(map[string]any{"method": "Page.domContentEventFired", "sessionId": sessionID, "params": map[string]any{}})
+		send(map[string]any{"method": "Page.loadEventFired", "sessionId": sessionID, "params": map[string]any{}})
+	}
+	f.mu.Unlock()
+
+	var synced string
+	b.RegisterSync([]string{"https://www.example.com"}, []string{"example.com"}, func(cks []Cookie, _ string) {
+		synced = cks[0].Value
+	})
+	if err := b.Visit(t.Context(), "https://www.example.com/sso"); err != nil {
+		t.Fatal(err)
+	}
+	if synced != "after-js-redirect" {
+		t.Fatalf("Visit synced %q, want after-js-redirect", synced)
+	}
+
+	// If loadEventFired never arrives after domContentEventFired, Visit falls back after visitLoadWait.
+	f.mu.Lock()
+	f.onNav = func(sessionID string, send func(any)) {
+		send(map[string]any{"method": "Page.domContentEventFired", "sessionId": sessionID, "params": map[string]any{}})
+	}
+	f.mu.Unlock()
+	b.visitLoadWait = 40 * time.Millisecond
+	if err := b.Visit(t.Context(), "https://www.example.com/slow-ads"); err != nil {
+		t.Fatalf("Visit with missing loadEventFired err = %v", err)
+	}
 }

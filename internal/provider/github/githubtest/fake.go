@@ -179,6 +179,13 @@ func (s *Server) RevokeAccess() {
 	s.access = map[string]bool{}
 }
 
+// RevokeRefresh invalidates every refresh token (forces bad_refresh_token).
+func (s *Server) RevokeRefresh() {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.refresh = map[string]bool{}
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-RateLimit-Remaining", "4999")

@@ -288,3 +288,77 @@ func TestFactorioPublishTargets(t *testing.T) {
 		t.Fatal("Capabilities.Publish follows Options.Keys")
 	}
 }
+
+func TestFactorioPublishRecreatesBadAPIKeyAndRetriesOnce(t *testing.T) {
+	f := newFakeUpload(t)
+	p, keys := f.provider(t, true)
+	// Store a stale/revoked key that init_upload refuses once, then accepts the recreated key.
+	const staleKey = "stale-revoked-key-0000"
+	if _, err := keys.Save(staleKey, "created", "Morgott"); err != nil {
+		t.Fatal(err)
+	}
+	origServe := f.srv.Config.Handler
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == initUploadPath && r.Header.Get("Authorization") == "Bearer "+staleKey {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":"InvalidApiKey","message":"revoked"}`)
+			return
+		}
+		origServe.ServeHTTP(w, r)
+	})
+	zipPath := modZip(t, "auto-build-and-deconstruct", "1.1.6")
+	res, err := p.Publish(t.Context(), lazy, provider.PublishRequest{Path: zipPath, Version: "1.1.6"}, nil)
+	if err != nil || res.VersionID != "1.1.6" {
+		t.Fatalf("publish after bad key = %+v, %v", res, err)
+	}
+	if f.count("POST "+createPath) != 1 || f.count("POST /upload/abc") != 1 || f.auth != "Bearer "+testKey {
+		t.Fatalf("calls = %v, auth = %q", f.calls, f.auth)
+	}
+}
+
+func TestFactorioPublishBadKeyRecreateFailureReturnsActualError(t *testing.T) {
+	const staleKey = "stale-revoked-key-0000"
+	zipPath := modZip(t, "auto-build-and-deconstruct", "1.1.6")
+
+	// Case 1: /create-api-key returns HTTP 500 during recreation — must NOT mask behind ErrBadAPIKey.
+	f := newFakeUpload(t)
+	p, keys := f.provider(t, true)
+	if _, err := keys.Save(staleKey, "created", "Morgott"); err != nil {
+		t.Fatal(err)
+	}
+	origServe := f.srv.Config.Handler
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case initUploadPath:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":"InvalidApiKey","message":"revoked"}`)
+		case createPath:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, "boom")
+		default:
+			origServe.ServeHTTP(w, r)
+		}
+	})
+	_, err := p.Publish(t.Context(), lazy, provider.PublishRequest{Path: zipPath, Version: "1.1.6"}, nil)
+	if err == nil || errors.Is(err, ErrBadAPIKey) || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("HTTP 500 during recreate: err = %v, want actual HTTP 500 error (not ErrBadAPIKey)", err)
+	}
+
+	// Case 2: Session.Restore fails transiently (DeadlineExceeded) — must NOT mask behind ErrBadAPIKey.
+	f2 := newFakeUpload(t)
+	keys2 := NewKeys(KeysOptions{Dir: t.TempDir(), HTTP: f2.srv.Client(), Site: f2.srv.URL})
+	if _, err := keys2.Save(staleKey, "created", "Morgott"); err != nil {
+		t.Fatal(err)
+	}
+	f2.failInit = "InvalidApiKey"
+	u, _ := url.Parse(f2.srv.URL)
+	jar := websession.Memory([]websession.Cookie{{Name: "session", Value: "expired", Domain: u.Hostname(), Path: "/"}}, "UA")
+	mgr := signin.New(signin.Spec{Platform: Platform, Probe: func(context.Context, *websession.Jar) (string, error) {
+		return "", context.DeadlineExceeded
+	}}, jar, nil)
+	p2 := New(Options{HTTP: f2.srv.Client(), Site: f2.srv.URL, Keys: keys2, Session: mgr})
+	_, err = p2.Publish(t.Context(), lazy, provider.PublishRequest{Path: zipPath, Version: "1.1.6"}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrBadAPIKey) {
+		t.Fatalf("restore timeout during recreate: err = %v, want DeadlineExceeded (not ErrBadAPIKey)", err)
+	}
+}

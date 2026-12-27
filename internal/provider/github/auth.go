@@ -94,7 +94,7 @@ type Auth struct {
 
 	mu        sync.Mutex
 	token     *Token     // cached; nil = not loaded or signed out
-	gen       uint64     // bumped by Logout: a token request begun before it is dropped
+	gen       uint64     // bumped on Logout and new logins: an older token request is dropped
 	refreshMu sync.Mutex // one refresh at a time: a used refresh token dies
 }
 
@@ -263,12 +263,12 @@ func (a *Auth) Exchange(ctx context.Context, code, verifier, redirectURI string)
 		"code":          {code},
 		"redirect_uri":  {redirectURI},
 		"code_verifier": {verifier},
-	}, "", "")
+	}, "", "", a.currentGen(), true)
 }
 
 // tokenRequest posts to the token endpoint, resolves the login, stores the token.
 // login/avatar are reused when already known (refresh).
-func (a *Auth) tokenRequest(ctx context.Context, form url.Values, login, avatar string) (Token, error) {
+func (a *Auth) tokenRequest(ctx context.Context, form url.Values, login, avatar string, gen uint64, newLogin bool) (Token, error) {
 	var out struct {
 		OAuthError
 		AccessToken           string `json:"access_token"`
@@ -276,9 +276,6 @@ func (a *Auth) tokenRequest(ctx context.Context, form url.Values, login, avatar 
 		RefreshToken          string `json:"refresh_token"`
 		RefreshTokenExpiresIn int64  `json:"refresh_token_expires_in"`
 	}
-	a.mu.Lock()
-	gen := a.gen
-	a.mu.Unlock()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.WebURL+"/login/oauth/access_token",
 		strings.NewReader(form.Encode()))
 	if err != nil {
@@ -309,7 +306,7 @@ func (a *Auth) tokenRequest(ctx context.Context, form url.Values, login, avatar 
 			return Token{}, err
 		}
 	}
-	if err := a.saveToken(&t, gen); err != nil {
+	if err := a.saveToken(&t, gen, newLogin); err != nil {
 		return Token{}, err
 	}
 	return t, nil
@@ -332,18 +329,21 @@ func (a *Auth) userProfile(ctx context.Context, accessToken string) (login, avat
 	return u.Login, u.AvatarURL, nil
 }
 
-// saveToken stores t unless Logout ran since the request began (gen): a late
-// refresh or exchange must not sign the user back in.
-func (a *Auth) saveToken(t *Token, gen uint64) error {
+// saveToken stores t unless Logout or another login ran since the request
+// began (gen): a late refresh or exchange must not overwrite newer state.
+func (a *Auth) saveToken(t *Token, gen uint64, newLogin bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.gen != gen {
-		return fmt.Errorf("%w: signed out while the token request ran", provider.ErrNotSignedIn)
+		return fmt.Errorf("%w: auth state changed while the token request ran", provider.ErrNotSignedIn)
 	}
 	if err := secret.WriteJSON(filepath.Join(a.Dir, tokenFile), t); err != nil {
 		return err
 	}
 	a.token = t
+	if newLogin {
+		a.gen++
+	}
 	return nil
 }
 
@@ -381,37 +381,118 @@ func (a *Auth) Profile() (login, avatarURL string) {
 	return t.Login, t.AvatarURL
 }
 
+// authState returns the logout generation and current login for cache invalidation.
+func (a *Auth) authState() (uint64, string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	t, err := a.loadToken()
+	if err != nil {
+		return a.gen, ""
+	}
+	return a.gen, t.Login
+}
+
+func (a *Auth) currentGen() uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.gen
+}
+
+// tokenSnapshot binds an access token to the logout generation and account it
+// belonged to when acquired, preventing cross-account retries or logouts.
+type tokenSnapshot struct {
+	token string
+	gen   uint64
+	login string
+}
+
 // AccessToken returns a valid user token, refreshing it shortly before expiry.
 // ErrNotSignedIn when there is no token or the refresh token is dead.
 func (a *Auth) AccessToken(ctx context.Context) (string, error) {
+	snap, err := a.accessToken(ctx)
+	return snap.token, err
+}
+
+func (a *Auth) accessToken(ctx context.Context) (tokenSnapshot, error) {
 	a.refreshMu.Lock()
 	defer a.refreshMu.Unlock()
 	a.mu.Lock()
 	t, err := a.loadToken()
+	gen := a.gen
 	a.mu.Unlock()
 	if err != nil {
-		return "", err
+		return tokenSnapshot{}, err
 	}
-	now := a.Now()
-	if t.Expiry.IsZero() || now.Add(refreshAhead).Before(t.Expiry) {
-		return t.AccessToken, nil
+	if t.Expiry.IsZero() || a.Now().Add(refreshAhead).Before(t.Expiry) {
+		return tokenSnapshot{token: t.AccessToken, gen: gen, login: t.Login}, nil
 	}
-	if t.RefreshToken == "" || (!t.RefreshExpiry.IsZero() && now.After(t.RefreshExpiry)) {
-		_ = a.Logout()
-		return "", provider.ErrNotSignedIn
-	}
-	nt, err := a.refresh(ctx, t)
-	if err != nil {
-		if _, ok := errors.AsType[*OAuthError](err); ok { // bad_refresh_token etc.: must sign in again
-			_ = a.Logout()
-			return "", fmt.Errorf("%w: %w", provider.ErrNotSignedIn, err)
-		}
-		return "", err
-	}
-	return nt.AccessToken, nil
+	return a.refreshLocked(ctx, t, gen)
 }
 
-func (a *Auth) refresh(ctx context.Context, t *Token) (Token, error) {
+// ForceRefresh refreshes the stored token after a 401 for failedToken, refusing
+// to switch accounts if expectedGen or expectedLogin no longer matches.
+// Concurrent callers for the same account share one refresh; transient failures
+// leave the stored refresh token intact instead of signing out.
+func (a *Auth) ForceRefresh(ctx context.Context, failedToken string, expectedGen uint64, expectedLogin string) (string, error) {
+	snap, err := a.forceRefresh(ctx, tokenSnapshot{token: failedToken, gen: expectedGen, login: expectedLogin})
+	return snap.token, err
+}
+
+func (a *Auth) forceRefresh(ctx context.Context, failed tokenSnapshot) (tokenSnapshot, error) {
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+	a.mu.Lock()
+	t, err := a.loadToken()
+	gen := a.gen
+	a.mu.Unlock()
+	if err != nil {
+		return tokenSnapshot{}, err
+	}
+	if gen != failed.gen || (failed.login != "" && t.Login != failed.login) {
+		return tokenSnapshot{}, fmt.Errorf("%w: account changed while request was in flight", provider.ErrNotSignedIn)
+	}
+	if failed.token != "" && t.AccessToken != failed.token {
+		return tokenSnapshot{token: t.AccessToken, gen: gen, login: t.Login}, nil
+	}
+	return a.refreshLocked(ctx, t, gen)
+}
+
+// refreshLocked exchanges t's refresh token (caller holds a.refreshMu).
+// Signs out only when the refresh token is missing/expired or rejected by
+// GitHub; transient network/5xx errors keep the stored refresh token.
+func (a *Auth) refreshLocked(ctx context.Context, t *Token, gen uint64) (tokenSnapshot, error) {
+	if t.RefreshToken == "" || (!t.RefreshExpiry.IsZero() && a.Now().After(t.RefreshExpiry)) {
+		_ = a.LogoutIf(gen, t.Login)
+		return tokenSnapshot{}, fmt.Errorf("%w: %w", provider.ErrNotSignedIn, provider.ErrRelogin)
+	}
+	nt, err := a.refresh(ctx, t, gen)
+	if err != nil {
+		if isPermanentRefreshError(err) {
+			_ = a.LogoutIf(gen, t.Login)
+			return tokenSnapshot{}, fmt.Errorf("%w: %w: %w", provider.ErrNotSignedIn, provider.ErrRelogin, err)
+		}
+		return tokenSnapshot{}, err
+	}
+	return tokenSnapshot{token: nt.AccessToken, gen: gen, login: nt.Login}, nil
+}
+
+func isPermanentRefreshError(err error) bool {
+	if oe, ok := errors.AsType[*OAuthError](err); ok {
+		switch oe.Code {
+		case "bad_refresh_token", "invalid_grant", "incorrect_client_credentials", "unauthorized_client", "access_denied":
+			return true
+		default:
+			return false
+		}
+	}
+	se, ok := errors.AsType[*statusError](err)
+	if !ok || (se.code != http.StatusBadRequest && se.code != http.StatusUnauthorized) {
+		return false
+	}
+	return !strings.Contains(se.msg, "temporarily_unavailable") && !strings.Contains(se.msg, "server_error")
+}
+
+func (a *Auth) refresh(ctx context.Context, t *Token, gen uint64) (Token, error) {
 	app, err := a.App()
 	if err != nil {
 		return Token{}, err
@@ -421,13 +502,33 @@ func (a *Auth) refresh(ctx context.Context, t *Token) (Token, error) {
 		"client_secret": {app.ClientSecret},
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {t.RefreshToken},
-	}, t.Login, t.AvatarURL)
+	}, t.Login, t.AvatarURL, gen, false)
 }
 
 // Logout forgets the user token (the app registration stays).
 func (a *Auth) Logout() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.token = nil
+	a.gen++
+	return secret.Remove(filepath.Join(a.Dir, tokenFile))
+}
+
+// LogoutIf forgets the user token only when the active generation and login
+// still match expectedGen and expectedLogin.
+func (a *Auth) LogoutIf(expectedGen uint64, expectedLogin string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.gen != expectedGen {
+		return nil
+	}
+	t, err := a.loadToken()
+	if err != nil {
+		return nil
+	}
+	if expectedLogin != "" && t.Login != expectedLogin {
+		return nil
+	}
 	a.token = nil
 	a.gen++
 	return secret.Remove(filepath.Join(a.Dir, tokenFile))
@@ -485,6 +586,7 @@ func (a *Auth) DevicePoll(ctx context.Context, dc DeviceCode) (Token, error) {
 	if err != nil {
 		return Token{}, err
 	}
+	gen := a.currentGen()
 	interval := time.Duration(dc.Interval) * a.PollUnit
 	for {
 		select {
@@ -496,7 +598,7 @@ func (a *Auth) DevicePoll(ctx context.Context, dc DeviceCode) (Token, error) {
 			"client_id":   {app.ClientID},
 			"device_code": {dc.DeviceCode},
 			"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
-		}, "", "")
+		}, "", "", gen, true)
 		var oe *OAuthError
 		switch {
 		case err == nil:
@@ -522,7 +624,8 @@ func (a *Auth) doJSON(req *http.Request, want int, out any) error {
 		return err
 	}
 	if resp.StatusCode != want {
-		return fmt.Errorf("unexpected status %s: %s", resp.Status, truncate(string(body), 200))
+		return &statusError{code: resp.StatusCode,
+			msg: fmt.Sprintf("unexpected status %s: %s", resp.Status, truncate(string(body), 200))}
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("decode response: %w", err)

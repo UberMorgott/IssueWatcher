@@ -290,6 +290,9 @@ func (p *Provider) page(ctx context.Context, mod, page int) (commentsResult, err
 // SyncItems implements provider.Provider: every root thread, all pages (a new
 // reply stays on its thread's old page), deduplicated by id.
 func (p *Provider) SyncItems(ctx context.Context, project provider.Project, _ time.Time) ([]provider.Item, error) {
+	if n, ok := p.b.(*native); ok && n.opts.Session != nil && !n.opts.Session.SignedIn() {
+		n.restore(ctx)
+	}
 	mod, err := modID(project.ExternalID)
 	if err != nil {
 		return nil, err

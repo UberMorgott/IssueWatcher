@@ -65,7 +65,7 @@ func (s Settings) status() Status {
 		Session: SessionNone, SignedIn: s.RefreshToken != "",
 	}
 	switch {
-	case st.HasCookies && s.SessionExpired:
+	case (st.HasCookies || st.SignedIn) && s.SessionExpired:
 		st.Session = SessionExpired
 	case st.HasCookies && s.Verified:
 		st.Session = SessionVerified

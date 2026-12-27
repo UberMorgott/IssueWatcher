@@ -233,3 +233,15 @@ func TestReloginCardOnce(t *testing.T) {
 		t.Fatalf("cards %v", cards)
 	}
 }
+
+func TestSteamSessionAndCheckWithEmptyCookiesRefreshToken(t *testing.T) {
+	if got := steamSession(steam.Status{SignedIn: true, HasCookies: false}); got != api.SessionQR {
+		t.Fatalf("steamSession(signedIn, no cookies) = %q, want %q", got, api.SessionQR)
+	}
+	if got := steamSession(steam.Status{SignedIn: false, HasCookies: true}); got != api.SessionManual {
+		t.Fatalf("steamSession(manual cookies) = %q, want %q", got, api.SessionManual)
+	}
+	if got := steamSession(steam.Status{}); got != api.SessionNone {
+		t.Fatalf("steamSession(empty) = %q, want %q", got, api.SessionNone)
+	}
+}

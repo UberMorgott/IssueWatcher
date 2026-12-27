@@ -136,38 +136,51 @@ func (p *Provider) UploadReleaseAsset(ctx context.Context, rel provider.Release,
 }
 
 // upload POSTs body (size bytes, streamed) to u and decodes the JSON answer.
-func (c *client) upload(ctx context.Context, u string, body io.Reader, size int64, contentType string, out any) error {
+func (c *client) upload(ctx context.Context, u string, body io.ReadSeeker, size int64, contentType string, out any) error {
 	if err := c.checkQuota(0); err != nil {
 		return err
 	}
-	token, err := c.auth.AccessToken(ctx)
+	snap, err := c.auth.accessToken(ctx)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, io.NopCloser(body))
-	if err != nil {
-		return err
+	for retried := false; ; retried = true {
+		if retried {
+			if _, err := body.Seek(0, io.SeekStart); err != nil {
+				return err
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, io.NopCloser(body))
+		if err != nil {
+			return err
+		}
+		req.ContentLength = size
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		req.Header.Set("Authorization", "Bearer "+snap.token)
+		req.Header.Set("Content-Type", contentType)
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return err
+		}
+		c.track(resp.Header)
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			if snap, err = c.retryUnauthorized(ctx, snap, retried, resp.Status); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := c.status(resp, data, req, snap); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("github: decode %s: %w", req.URL.Path, err)
+		}
+		return nil
 	}
-	req.ContentLength = size
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", contentType)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	c.track(resp.Header)
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return err
-	}
-	if err := c.status(resp, data, req); err != nil {
-		return err
-	}
-	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("github: decode %s: %w", req.URL.Path, err)
-	}
-	return nil
 }

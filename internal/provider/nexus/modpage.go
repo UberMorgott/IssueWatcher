@@ -241,7 +241,7 @@ func checkPageEdit(e provider.ModPageEdit) error {
 
 // loadPage reads the page as the editor does: the Mod query and the settings.
 func (n *native) loadPage(ctx context.Context, externalID string) (loadedPage, error) {
-	if err := n.signedIn(); err != nil {
+	if err := n.ensureSignedIn(ctx); err != nil {
 		return loadedPage{}, err
 	}
 	game, mod, err := parseProject(externalID)
@@ -256,7 +256,17 @@ func (n *native) loadPage(ctx context.Context, externalID string) (loadedPage, e
 		Mod *editorMod `json:"mod"`
 	}
 	vars := map[string]any{"gameId": strconv.Itoa(gid), "modId": strconv.Itoa(mod)}
-	if err := n.graphql(ctx, n.opts.APIRouter, n.opts.Session.Jar(), "Mod", modEditQuery, vars, &d); err != nil {
+	err = n.graphql(ctx, n.opts.APIRouter, n.opts.Session.Jar(), "Mod", modEditQuery, vars, &d)
+	if errors.Is(err, provider.ErrNotSignedIn) && n.opts.Session != nil {
+		if rerr := n.opts.Session.Restore(ctx); rerr != nil {
+			if !errors.Is(rerr, browser.ErrNoBrowser) || n.opts.Session.SignedIn() {
+				return loadedPage{}, rerr
+			}
+		} else if n.opts.Session.SignedIn() {
+			err = n.graphql(ctx, n.opts.APIRouter, n.opts.Session.Jar(), "Mod", modEditQuery, vars, &d)
+		}
+	}
+	if err != nil {
 		return loadedPage{}, err
 	}
 	if d.Mod == nil {
@@ -291,6 +301,17 @@ func (n *native) flameworkGet(ctx context.Context, what, u, modPage string, out 
 	r, err := n.opts.Browser.Fetch(ctx, browser.Request{URL: u, Page: modPage})
 	if err != nil {
 		return err
+	}
+	if r.Status == 419 {
+		if rerr := n.refreshFor419(ctx, modPage); rerr != nil {
+			return rerr
+		}
+		if n.opts.Session != nil && !n.opts.Session.SignedIn() {
+			return fmt.Errorf("%w: nexus: %s HTTP %d", provider.ErrRelogin, what, r.Status)
+		}
+		if r, err = n.opts.Browser.Fetch(ctx, browser.Request{URL: u, Page: modPage}); err != nil {
+			return err
+		}
 	}
 	if r.Status != http.StatusOK {
 		if r.Status == http.StatusUnauthorized || r.Status == 419 {
@@ -406,9 +427,20 @@ func (lp loadedPage) changed(e provider.ModPageEdit) []string {
 
 // saveEditor sends the save once in the browser (flameworkFetch: JSON,
 // credentials included); anything but a clear answer is errWriteUnsure.
+// On HTTP 419 (stale CSRF token, nothing saved) it refreshes once and retries.
 func (n *native) saveEditor(ctx context.Context, u, modPage string, body []byte) error {
-	r, err := n.opts.Browser.Fetch(ctx, browser.Request{URL: u, Page: modPage, Method: http.MethodPost,
-		Headers: map[string]string{"Content-Type": "application/json"}, Body: string(body)})
+	req := browser.Request{URL: u, Page: modPage, Method: http.MethodPost,
+		Headers: map[string]string{"Content-Type": "application/json"}, Body: string(body)}
+	r, err := n.opts.Browser.Fetch(ctx, req)
+	if err == nil && r.Status == 419 {
+		if rerr := n.refreshFor419(ctx, modPage); rerr != nil {
+			return rerr
+		}
+		if n.opts.Session != nil && !n.opts.Session.SignedIn() {
+			return n.refusal(r)
+		}
+		r, err = n.opts.Browser.Fetch(ctx, req)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: POST %s: %w", errWriteUnsure, strings.TrimPrefix(u, n.opts.Site+"/api/flamework/"), err)
 	}

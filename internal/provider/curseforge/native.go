@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -41,7 +42,7 @@ type NativeOptions struct {
 }
 
 // Origins are the https origins the native engine uses in the browser.
-var Origins = []string{"https://www.curseforge.com"}
+var Origins = []string{"https://www.curseforge.com", "https://sso.curseforge.com"}
 
 const (
 	siteOrigin   = "https://www.curseforge.com"
@@ -64,7 +65,8 @@ func SignInSpecBrowser(hc *http.Client, log *slog.Logger, br Fetcher) signin.Spe
 	n := &native{opts: NativeOptions{HTTP: hc, Browser: br}, now: time.Now}
 	n.fill()
 	return signin.Spec{
-		Platform: Platform, LoginURL: signInURL, Domains: []string{"curseforge.com"}, Origins: Origins, Log: log,
+		Platform: Platform, LoginURL: signInURL, SilentRefreshURL: signInURL,
+		Domains: []string{"curseforge.com"}, Origins: Origins, Log: log,
 		Probe: func(ctx context.Context, jar *websession.Jar) (string, error) {
 			s, _, err := n.check(ctx, jar)
 			if err != nil {
@@ -122,14 +124,33 @@ func (n *native) jar() *websession.Jar {
 	return n.opts.Session.Jar()
 }
 
-// getJSON reads u (anonymous unless jar) and decodes it.
+func (n *native) restore(ctx context.Context) {
+	if n.opts.Session == nil {
+		return
+	}
+	if err := n.opts.Session.Restore(ctx); err != nil {
+		n.log.Debug("curseforge: background sign-in restore failed", "err", err)
+	}
+}
+
+// getJSON reads u (anonymous unless jar) and decodes it. Keyless site reads
+// challenged by Cloudflare fall back to Browser.Fetch; anonymous challenges
+// return websession.ErrChallenge (transient), never ErrRelogin.
 func (n *native) getJSON(ctx context.Context, u string, jar *websession.Jar, out any) (int, error) {
 	res, err := n.client(jar).Do(ctx, http.MethodGet, u, http.Header{"Accept": {"application/json"}}, nil, jar == nil)
+	if errors.Is(err, websession.ErrChallenge) && jar == nil && n.opts.Browser != nil && strings.HasPrefix(u, n.opts.Site) {
+		r, berr := n.opts.Browser.Fetch(ctx, browser.Request{URL: u, Headers: map[string]string{"Accept": "application/json"}})
+		if berr != nil {
+			return r.Status, berr
+		}
+		res = websession.Result{Status: r.Status, Body: []byte(r.Body), URL: r.URL}
+		err = nil
+	}
 	switch {
-	case errors.Is(err, websession.ErrChallenge):
+	case errors.Is(err, websession.ErrChallenge) && jar != nil:
 		return res.Status, fmt.Errorf("%w: %w", ErrRelogin, err)
 	case err != nil:
-		return 0, err
+		return res.Status, err
 	case res.Status == http.StatusTooManyRequests:
 		return res.Status, &provider.RateLimitError{Reset: n.now().Add(15 * time.Minute)}
 	case res.Status < 200 || res.Status >= 300:
@@ -202,7 +223,21 @@ func profileAnswer(s sessionResult, status int, body []byte) (sessionResult, err
 }
 
 func (n *native) status(ctx context.Context) (sessionResult, error) {
-	s, _, err := n.check(ctx, n.jar())
+	if n.opts.Session != nil && !n.opts.Session.SignedIn() {
+		n.restore(ctx)
+	}
+	jar := n.jar()
+	s, _, err := n.check(ctx, jar)
+	if err == nil && !s.LoggedIn && n.opts.Session != nil {
+		var before []websession.Cookie
+		if jar != nil {
+			before = jar.Cookies()
+		}
+		n.restore(ctx)
+		if jar2 := n.jar(); jar2 != nil && !slices.Equal(before, jar2.Cookies()) {
+			s, _, err = n.check(ctx, jar2)
+		}
+	}
 	return s, err
 }
 
@@ -215,7 +250,7 @@ func (n *native) check(ctx context.Context, jar *websession.Jar) (sessionResult,
 	}
 	r, err := n.opts.Browser.Fetch(ctx, browser.Request{URL: n.opts.Site + "/api/v1/users/profile", Headers: map[string]string{"Accept": "application/json"}})
 	if err != nil {
-		return s, false, nil //nolint:nilerr // the plain answer (challenged) stands
+		return s, false, err
 	}
 	bs, err := profileAnswer(s, r.Status, []byte(r.Body))
 	return bs, false, err
@@ -459,10 +494,48 @@ func StripHTML(h string) string {
 
 // ── writes ───────────────────────────────────────────────────────
 
+// browserXSRF reads the live XSRF token from the browser profile cookies (which
+// may be newer than the persisted jar after challenge clearance or SSO bounce),
+// falling back to jar.
+func (n *native) browserXSRF(ctx context.Context, jar *websession.Jar) string {
+	if cb, ok := n.opts.Browser.(interface {
+		Cookies(context.Context, []string) ([]browser.Cookie, error)
+	}); ok {
+		if cks, err := cb.Cookies(ctx, []string{"curseforge.com"}); err == nil {
+			var fallback string
+			for _, c := range cks {
+				switch c.Name {
+				case "XSRF-TOKEN":
+					if c.Value != "" {
+						return c.Value
+					}
+				case "X-XSRF-TOKEN":
+					if c.Value != "" {
+						fallback = c.Value
+					}
+				}
+			}
+			if fallback != "" {
+				return fallback
+			}
+		}
+	}
+	if n.opts.Session != nil {
+		n.opts.Session.SyncCookies(ctx)
+	}
+	if v := jar.Value("XSRF-TOKEN"); v != "" {
+		return v
+	}
+	return jar.Value("X-XSRF-TOKEN")
+}
+
 // post sends one comment. A read-only preflight (users/profile over plain
 // HTTP) picks the transport: plain when it answers 200, else the browser.
 // Anything but a clear answer is errWriteUnsure (read back, never re-sent).
 func (n *native) post(ctx context.Context, mod int, html string, parent int) (postResult, error) {
+	if n.opts.Session != nil && !n.opts.Session.SignedIn() {
+		n.restore(ctx)
+	}
 	jar := n.jar()
 	if jar == nil || jar.Empty() {
 		return postResult{}, fmt.Errorf("%w: curseforge: no session (Settings › Платформы › Подключить)", provider.ErrNotSignedIn)
@@ -470,6 +543,17 @@ func (n *native) post(ctx context.Context, mod int, html string, parent int) (po
 	s, plain, err := n.check(ctx, jar)
 	if err != nil {
 		return postResult{}, err
+	}
+	if !s.LoggedIn && n.opts.Session != nil {
+		before := jar.Cookies()
+		n.restore(ctx)
+		if jar2 := n.jar(); jar2 != nil && !slices.Equal(before, jar2.Cookies()) {
+			jar = jar2
+			s, plain, err = n.check(ctx, jar)
+			if err != nil {
+				return postResult{}, err
+			}
+		}
 	}
 	if !s.LoggedIn {
 		return postResult{}, fmt.Errorf("%w (%s)", ErrRelogin, s.Detail)
@@ -482,13 +566,13 @@ func (n *native) post(ctx context.Context, mod int, html string, parent int) (po
 	if err != nil {
 		return postResult{}, err
 	}
-	xsrf := jar.Value("XSRF-TOKEN")
-	if xsrf == "" {
-		xsrf = jar.Value("X-XSRF-TOKEN")
-	}
 	var status int
 	var answer []byte
 	if plain {
+		xsrf := jar.Value("XSRF-TOKEN")
+		if xsrf == "" {
+			xsrf = jar.Value("X-XSRF-TOKEN")
+		}
 		h := http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json"}}
 		if xsrf != "" {
 			h.Set("X-XSRF-TOKEN", xsrf)
@@ -500,7 +584,7 @@ func (n *native) post(ctx context.Context, mod int, html string, parent int) (po
 		status, answer = res.Status, res.Body
 	} else {
 		hdr := map[string]string{"Content-Type": "application/json", "Accept": "application/json"}
-		if xsrf != "" {
+		if xsrf := n.browserXSRF(ctx, jar); xsrf != "" {
 			hdr["X-XSRF-TOKEN"] = xsrf
 		}
 		r, err := n.opts.Browser.Fetch(ctx, browser.Request{URL: n.opts.Site + "/api/v1/comments", Method: http.MethodPost, Headers: hdr, Body: string(body)})

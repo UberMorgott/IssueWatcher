@@ -64,63 +64,84 @@ func (c *client) rate() (provider.RateStatus, bool) {
 	return provider.RateStatus{Limit: c.limit, Remaining: c.remaining, Reset: c.reset}, c.known
 }
 
+// retryUnauthorized handles HTTP 401: the first hit attempts one silent refresh
+// via forceRefresh for the same account; a second 401 signs out only if the
+// active account/generation still matches.
+func (c *client) retryUnauthorized(ctx context.Context, used tokenSnapshot, retried bool, status string) (tokenSnapshot, error) {
+	if !retried {
+		return c.auth.forceRefresh(ctx, used)
+	}
+	_ = c.auth.LogoutIf(used.gen, used.login)
+	return tokenSnapshot{}, fmt.Errorf("%w: %w: %s", provider.ErrNotSignedIn, provider.ErrRelogin, status)
+}
+
 // do sends an authenticated JSON request. reserve is the quota to keep back
 // (sync keeps minRemaining, user actions 0).
 func (c *client) do(ctx context.Context, method, u string, in, out any, reserve int) error {
 	if err := c.checkQuota(reserve); err != nil {
 		return err
 	}
-	token, err := c.auth.AccessToken(ctx)
+	snap, err := c.auth.accessToken(ctx)
 	if err != nil {
 		return err
 	}
-	var body io.Reader
+	var payload []byte
 	if in != nil {
-		b, err := json.Marshal(in)
+		if payload, err = json.Marshal(in); err != nil {
+			return err
+		}
+	}
+	for retried := false; ; retried = true {
+		var body io.Reader
+		if payload != nil {
+			body = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, u, body)
 		if err != nil {
 			return err
 		}
-		body = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, u, body)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("Authorization", "Bearer "+token)
-	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	c.track(resp.Header)
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return err
-	}
-	if err := c.status(resp, data, req); err != nil {
-		return err
-	}
-	if out == nil {
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		req.Header.Set("Authorization", "Bearer "+snap.token)
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return err
+		}
+		c.track(resp.Header)
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			if snap, err = c.retryUnauthorized(ctx, snap, retried, resp.Status); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := c.status(resp, data, req, snap); err != nil {
+			return err
+		}
+		if out == nil {
+			return nil
+		}
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("github: decode %s: %w", req.URL.Path, err)
+		}
 		return nil
 	}
-	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("github: decode %s: %w", req.URL.Path, err)
-	}
-	return nil
 }
 
 // status maps an error response: 401 signs out, 429/403 rate limits (primary
 // or secondary), anything else non-2xx is an error.
-func (c *client) status(resp *http.Response, data []byte, req *http.Request) error {
+func (c *client) status(resp *http.Response, data []byte, req *http.Request, used tokenSnapshot) error {
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
-		_ = c.auth.Logout() // revoked or expired beyond refresh
-		return fmt.Errorf("%w: %s", provider.ErrNotSignedIn, resp.Status)
+		_ = c.auth.LogoutIf(used.gen, used.login) // revoked or expired beyond refresh
+		return fmt.Errorf("%w: %w: %s", provider.ErrNotSignedIn, provider.ErrRelogin, resp.Status)
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden:
 		secondary := strings.Contains(strings.ToLower(string(data)), "secondary rate limit")
 		if resp.StatusCode == http.StatusTooManyRequests || secondary ||
@@ -215,40 +236,49 @@ func (c *client) conditional(ctx context.Context, u, etag string) (condResult, e
 	if err := c.checkQuota(minRemaining); err != nil {
 		return res, err
 	}
-	token, err := c.auth.AccessToken(ctx)
+	snap, err := c.auth.accessToken(ctx)
 	if err != nil {
 		return res, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return res, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("Authorization", "Bearer "+token)
-	if etag != "" {
-		req.Header.Set("If-None-Match", etag)
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return res, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	c.track(resp.Header)
-	if s, err := strconv.Atoi(resp.Header.Get("X-Poll-Interval")); err == nil && s > 0 {
-		res.pollInterval = time.Duration(s) * time.Second
-	}
-	if resp.StatusCode == http.StatusNotModified {
-		res.notModified = true
+	for retried := false; ; retried = true {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return res, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		req.Header.Set("Authorization", "Bearer "+snap.token)
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return res, err
+		}
+		c.track(resp.Header)
+		if s, err := strconv.Atoi(resp.Header.Get("X-Poll-Interval")); err == nil && s > 0 {
+			res.pollInterval = time.Duration(s) * time.Second
+		}
+		if resp.StatusCode == http.StatusNotModified {
+			_ = resp.Body.Close()
+			res.notModified = true
+			return res, nil
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return res, readErr
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			if snap, err = c.retryUnauthorized(ctx, snap, retried, resp.Status); err != nil {
+				return res, err
+			}
+			continue
+		}
+		if err := c.status(resp, data, req, snap); err != nil {
+			return res, err
+		}
+		res.etag, res.body = resp.Header.Get("ETag"), data
 		return res, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return res, err
-	}
-	if err := c.status(resp, data, req); err != nil {
-		return res, err
-	}
-	res.etag, res.body = resp.Header.Get("ETag"), data
-	return res, nil
 }

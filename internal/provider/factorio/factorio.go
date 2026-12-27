@@ -152,9 +152,19 @@ var errNotFound = errors.New("not found")
 
 // ── account & projects ───────────────────────────────────────────
 
+func (p *Provider) restore(ctx context.Context) {
+	if p.opts.Session == nil {
+		return
+	}
+	if err := p.opts.Session.Restore(ctx); err != nil {
+		p.opts.Log.Debug("factorio: background sign-in restore failed", "err", err)
+	}
+}
+
 // Account implements provider.Provider: the configured portal username, else
 // the signed-in one.
-func (p *Provider) Account(context.Context) (string, error) {
+func (p *Provider) Account(ctx context.Context) (string, error) {
+	p.restore(ctx)
 	if a := strings.TrimSpace(p.opts.Author()); a != "" {
 		return a, nil
 	}
@@ -359,6 +369,9 @@ const overlap = 2 * time.Second
 // by last message) until a thread's last message is older than since, each
 // newer thread re-read; since zero, or the hourly sweep, reads all.
 func (p *Provider) SyncItems(ctx context.Context, project provider.Project, since time.Time) ([]provider.Item, error) {
+	if p.opts.Session != nil && !p.opts.Session.SignedIn() {
+		p.restore(ctx)
+	}
 	mod := project.ExternalID
 	if mod == "" {
 		return nil, errors.New("factorio: empty project id")
@@ -478,7 +491,8 @@ func (p *Provider) FullReconcile(ctx context.Context, project provider.Project, 
 func SignInSpec(hc *http.Client, log *slog.Logger) signin.Spec {
 	p := New(Options{HTTP: hc})
 	return signin.Spec{
-		Platform: Platform, LoginURL: signInURL, Domains: []string{"factorio.com"}, Origins: Origins, Log: log,
+		Platform: Platform, LoginURL: signInURL, SilentRefreshURL: signInURL,
+		Domains: []string{"factorio.com"}, Origins: Origins, Log: log,
 		Probe: func(ctx context.Context, jar *websession.Jar) (string, error) { return p.whoAmI(ctx, jar) },
 	}
 }

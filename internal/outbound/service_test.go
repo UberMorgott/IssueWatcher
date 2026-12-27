@@ -4,14 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/UberMorgott/issuewatcher/internal/provider"
+	"github.com/UberMorgott/issuewatcher/internal/provider/github"
+	"github.com/UberMorgott/issuewatcher/internal/provider/github/githubtest"
 	"github.com/UberMorgott/issuewatcher/internal/provider/modkit"
 	"github.com/UberMorgott/issuewatcher/internal/provider/steam"
 )
+
+var _ projectWriteChecker = (*github.Provider)(nil)
 
 // fake is a provider that records replies and never touches a network.
 type fake struct {
@@ -245,5 +250,50 @@ func TestReadPerProvider(t *testing.T) {
 	}
 	if _, err := s.Do(t.Context(), Request{Verb: VerbRead, URL: "https://github.com/o/r/issues/8"}); code(err) != CodeNotFound {
 		t.Fatalf("github not an issue: %v", err)
+	}
+}
+
+func TestGitHubThirdPartyRepoRefusedInDryRun(t *testing.T) {
+	gh := githubtest.New(t)
+	gh.Mu.Lock()
+	gh.Repos = []string{"Octo/App"}
+	gh.Issues = []*githubtest.Issue{
+		{ID: "I_own", Repo: "octo/app", Number: 1, Title: "Own", Author: "alice", Open: true},
+		{ID: "I_third", Repo: "AdvizeGH/Advize_ValheimMods", Number: 45, Title: "Third", Author: "bob", Open: true},
+	}
+	gh.Mu.Unlock()
+
+	a := github.NewAuth(filepath.Join(t.TempDir(), "secrets"))
+	a.WebURL, a.APIURL, a.HTTP = gh.URL, gh.URL, gh.Client()
+	if _, err := a.ConvertManifest(t.Context(), githubtest.ManifestCode, 4567); err != nil {
+		t.Fatal(err)
+	}
+	verifier, challenge := github.PKCE()
+	if _, err := a.Exchange(t.Context(), gh.IssueCode(challenge), verifier, "http://127.0.0.1:4567"+github.CallbackPath); err != nil {
+		t.Fatal(err)
+	}
+	s := service(github.NewProvider(a))
+
+	// Public third-party repo issue is still readable.
+	r, err := s.Do(t.Context(), Request{Verb: VerbRead, URL: "https://github.com/AdvizeGH/Advize_ValheimMods/issues/45"})
+	if err != nil || r.Count != 1 || r.Threads[0].ID != "I_third" {
+		t.Fatalf("read third-party: %+v %v", r, err)
+	}
+
+	// Both dry-run and real reply/post to a third-party repo are refused with CodeReplyOff.
+	for _, req := range []Request{
+		{Verb: VerbReply, URL: "https://github.com/AdvizeGH/Advize_ValheimMods/issues/45", Body: "hi", DryRun: true},
+		{Verb: VerbPost, URL: "https://github.com/AdvizeGH/Advize_ValheimMods/issues/45", Body: "hi", DryRun: true},
+		{Verb: VerbReply, URL: "https://github.com/AdvizeGH/Advize_ValheimMods/issues/45", Body: "hi", DryRun: false},
+	} {
+		if _, err := s.Do(t.Context(), req); code(err) != CodeReplyOff {
+			t.Errorf("%+v: err = %v, want %s", req, err, CodeReplyOff)
+		}
+	}
+
+	// Installed repo (case-insensitive match against Octo/App) passes dry-run.
+	r, err = s.Do(t.Context(), Request{Verb: VerbReply, URL: "https://github.com/octo/app/issues/1", Body: "hi", DryRun: true})
+	if err != nil || r.Code != CodeDryRun {
+		t.Fatalf("installed repo dry-run: %+v %v", r, err)
 	}
 }
