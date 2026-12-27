@@ -5,8 +5,6 @@ import DataTable from 'primevue/datatable'
 import Column from 'primevue/column'
 import Button from 'primevue/button'
 import Skeleton from 'primevue/skeleton'
-import type { EChartsCoreOption } from 'echarts/core'
-import EChart, { type ChartTheme } from '../components/EChart.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ListPage from '../components/ListPage.vue'
 import ConnectHero from '../components/ConnectHero.vue'
@@ -20,10 +18,10 @@ import Menu from 'primevue/menu'
 import type { MenuItem } from 'primevue/menuitem'
 import { isModPlatform, platformName } from '../lib/platforms'
 import { api } from '../api/client'
-import type { Integration, PublishTarget, Repo, Stats } from '../api/types'
+import type { Integration, PublishTarget, Repo } from '../api/types'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '../stores/app'
-import { absTime, relTime, repoColor, repoOwner, shortDay, shortRepo } from '../lib/format'
+import { absTime, relTime, repoColor, repoOwner, shortRepo } from '../lib/format'
 import { useChunks } from '../lib/chunks'
 import type { DataTableSortEvent } from 'primevue/datatable'
 import { useTriage } from '../lib/jobs'
@@ -41,8 +39,6 @@ function triageTopN(key: string): number {
 }
 const { t } = useI18n()
 const filter = ref('')
-const expanded = ref<Record<string, boolean>>({})
-const repoStats = reactive<Record<number, Stats | 'loading' | 'error'>>({})
 
 // Server-sorted keyset chunks (sort/filter changes start over); more rows load
 // when the sentinel below the table comes within ~2 screens.
@@ -81,27 +77,22 @@ watch(sentinel, (el) => {
   observer?.disconnect()
   if (el) observer?.observe(el)
 })
-onBeforeUnmount(() => observer?.disconnect())
+onBeforeUnmount(() => {
+  window.clearTimeout(filterTimer)
+  observer?.disconnect()
+})
 /** Projects = grouped rows (linked mod pages are part of their project), unfiltered. */
 const projectCount = computed(() => (!filter.value.trim() && list.total.value != null ? list.total.value : app.repos.filter((r) => !r.linkedTo).length))
-/** Header totals: open issues and bug reports, open comment threads apart (Открыто = the same count as the column and chips). */
+/** Header totals: open/closed issues and bug reports, open comment threads apart (matches Overview). */
 const totals = computed(() =>
   app.repos.reduce(
-    (a, r) => ({ open: a.open + openIssues(r), comments: a.comments + (r.openComments ?? 0), closed: a.closed + r.closed }),
+    (a, r) => ({ open: a.open + openIssues(r), comments: a.comments + (r.openComments ?? 0), closed: a.closed + closedIssues(r) }),
     { open: 0, comments: 0, closed: 0 },
   ),
 )
 
-async function onExpand(e: { data: Repo }) {
-  const id = e.data.id
-  if (repoStats[id] && repoStats[id] !== 'error') return
-  repoStats[id] = 'loading'
-  const r = await api.stats(id)
-  repoStats[id] = r.ok ? r.data : 'error'
-}
-
 // Live data: re-read the loaded range in place (same sort, no scroll jump) and take its cursor too,
-// so the next chunk continues after the re-read rows; open charts refetch quietly.
+// so the next chunk continues after the re-read rows.
 watch(
   () => app.dataVersion,
   async () => {
@@ -111,28 +102,8 @@ watch(
       const r = await api.reposChunk(sortField.value, sortOrder.value < 0, filter.value.trim(), '', Math.min(Math.max(n, 50), 1000), true)
       if (r.ok && key === [sortField.value, sortOrder.value, filter.value.trim()].join('|')) list.replace(r.data)
     }
-    for (const k of Object.keys(expanded.value)) {
-      const id = Number(k)
-      void api.stats(id).then((r) => {
-        if (r.ok) repoStats[id] = r.data
-      })
-    }
   },
 )
-
-function chart(repo: Repo, s: Stats) {
-  const names = { opened: t('overview.opened'), closed: t('overview.closed') }
-  return (c: ChartTheme): EChartsCoreOption => ({
-    grid: { left: 30, right: 8, top: 10, bottom: 22 },
-    tooltip: { trigger: 'axis', backgroundColor: c.surface, borderColor: c.border, textStyle: { color: c.text } },
-    xAxis: { type: 'category', data: s.weekly.map((w) => shortDay(w.start)), axisLine: { lineStyle: { color: c.border } }, axisTick: { show: false }, axisLabel: { color: c.muted, interval: 4 } },
-    yAxis: { type: 'value', minInterval: 1, splitLine: { lineStyle: { color: c.border, type: 'dashed' } }, axisLabel: { color: c.muted } },
-    series: [
-      { name: names.opened, type: 'line', smooth: true, symbol: 'none', data: s.weekly.map((w) => w.opened), lineStyle: { color: repoColor(repo.id), width: 2 }, itemStyle: { color: repoColor(repo.id) }, areaStyle: { color: repoColor(repo.id), opacity: 0.12 } },
-      { name: names.closed, type: 'line', smooth: true, symbol: 'none', data: s.weekly.map((w) => w.closed), lineStyle: { color: c.closed, width: 2, type: 'dashed' }, itemStyle: { color: c.closed } },
-    ],
-  })
-}
 
 // «Выбрать» / «Изменить» in the folder column: the shared folder dialog.
 const folderOpen = ref(false)
@@ -155,8 +126,9 @@ const channels = (r: Repo): Integration[] =>
   r.integrations?.length
     ? r.integrations
     : [{ id: r.id, name: r.name, url: r.url, platform: r.platform || 'github', open: r.open, closed: r.closed, unread: r.unread, openComments: r.openComments, unreadComments: r.unreadComments, lastSync: r.lastSync ?? '' }]
-/** Open / unread issues and bug reports of a channel or row: everything but comments. */
+/** Open / closed / unread issues and bug reports of a channel or row: everything but comments. */
 const openIssues = (c: { open: number; openComments?: number }) => c.open - (c.openComments ?? 0)
+const closedIssues = (c: { closed: number; closedComments?: number }) => c.closed - (c.closedComments ?? 0)
 const unreadIssues = (c: { unread: number; unreadComments?: number }) => c.unread - (c.unreadComments ?? 0)
 /** Issues (or comments) of the whole project on one platform (the project filter spans its linked mod pages). */
 const issuesTo = (r: Repo, platform: string, unread = false, page: 'issues' | 'comments' = 'issues') => ({
@@ -304,7 +276,18 @@ function openRelease(r: Repo) {
   releaseOpen.value = true
 }
 
-const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.open + r.closed)) * 100) : 0)
+const closedShare = (r: Repo) => {
+  const o = openIssues(r)
+  const c = closedIssues(r)
+  return o + c ? Math.round((c / (o + c)) * 100) : 0
+}
+/** Single-channel rows only show chips when there are comment counters, sync trouble, or a link-mods action. */
+const showRowChips = (r: Repo) => {
+  const list = channels(r)
+  if (list.length > 1) return true
+  const only = list[0]
+  return !!(only && (only.openComments || only.unreadComments || channelTrouble(only.platform))) || (!isModPlatform(r.platform) && hasMods.value)
+}
 </script>
 
 <template>
@@ -372,7 +355,6 @@ const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.
 
         <div class="panel table-panel">
           <DataTable
-            v-model:expanded-rows="expanded"
             class="iw-projects"
             :value="rows"
             data-key="id"
@@ -380,7 +362,6 @@ const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.
             :sort-field="sortField"
             :sort-order="sortOrder"
             @sort="onSort"
-            @row-expand="onExpand"
           >
             <template #empty>
               <EmptyState
@@ -413,10 +394,6 @@ const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.
             </template>
 
             <Column
-              expander
-              header-style="width: 3rem"
-            />
-            <Column
               field="name"
               :header="t('projects.colProject')"
               sortable
@@ -439,62 +416,97 @@ const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.
                       {{ isModPlatform(data.platform) ? data.name : shortRepo(data.name) }}
                     </RouterLink>
                     <span class="owner">{{ isModPlatform(data.platform) ? platformName(data.platform) : repoOwner(data.name) }}</span>
-                    <!-- Channels: the project itself + its linked mod pages, each with its counters -->
-                    <span class="chips">
-                      <span
-                        v-for="c in channels(data)"
-                        :key="c.id"
-                        class="chip channel"
-                        :class="{ trouble: !!channelTrouble(c.platform) }"
-                      >
-                        <a
-                          v-if="c.id !== data.id"
-                          v-tooltip.top="channelTip(c, t('projects.openModPage') + ' · ' + channelLabel(c))"
-                          :href="safeUrl(c.url)"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          class="chip-link"
-                          :aria-label="channelTip(c)"
-                        ><PlatformIcon
-                          :platform="c.platform"
-                          :size="12"
-                        /></a>
-                        <PlatformIcon
-                          v-else
-                          :platform="c.platform"
-                          :size="12"
-                        />
-                        <RouterLink
-                          v-tooltip.top="channelTip(c, t('projects.channelIssues', { platform: channelLabel(c) }) + ' · ' + openIssues(c) + ' ' + t('words.open', openIssues(c)))"
-                          :to="issuesTo(data, c.platform)"
-                          class="count mono"
-                        >{{ openIssues(c) }}</RouterLink>
-                        <RouterLink
-                          v-if="unreadIssues(c)"
-                          v-tooltip.top="channelTip(c, t('projects.channelUnread', { platform: channelLabel(c) }) + ' · ' + unreadIssues(c) + ' ' + t('words.unread', unreadIssues(c)))"
-                          :to="issuesTo(data, c.platform, true)"
-                          class="count unread mono"
-                        >{{ unreadIssues(c) }}</RouterLink>
-                        <!-- A mod page's comment thread: its own counters, deep-linked to the Comments page -->
-                        <template v-if="c.openComments || c.unreadComments">
+                    <!-- Channels: multi-channel rows show per-platform counters; single-channel rows skip redundant issue counts already in Open/Unread columns -->
+                    <span
+                      v-if="showRowChips(data)"
+                      class="chips"
+                    >
+                      <template v-if="channels(data).length > 1">
+                        <span
+                          v-for="c in channels(data)"
+                          :key="c.id"
+                          class="chip channel"
+                          :class="{ trouble: !!channelTrouble(c.platform) }"
+                        >
+                          <a
+                            v-if="c.id !== data.id"
+                            v-tooltip.top="channelTip(c, t('projects.openModPage') + ' · ' + channelLabel(c))"
+                            :href="safeUrl(c.url)"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="chip-link"
+                            :aria-label="channelTip(c)"
+                          ><PlatformIcon
+                            :platform="c.platform"
+                            :size="12"
+                          /></a>
+                          <PlatformIcon
+                            v-else
+                            :platform="c.platform"
+                            :size="12"
+                          />
                           <RouterLink
-                            v-tooltip.top="channelTip(c, t('projects.channelComments', { platform: channelLabel(c) }) + ' · ' + (c.openComments ?? 0) + ' ' + t('words.open', c.openComments ?? 0))"
-                            :to="issuesTo(data, c.platform, false, 'comments')"
-                            class="count comments mono"
-                          ><i class="pi pi-comments" />{{ c.openComments ?? 0 }}</RouterLink>
+                            v-tooltip.top="channelTip(c, t('projects.channelIssues', { platform: channelLabel(c) }) + ' · ' + openIssues(c) + ' ' + t('words.open', openIssues(c)))"
+                            :to="issuesTo(data, c.platform)"
+                            class="count mono"
+                          >{{ openIssues(c) }}</RouterLink>
                           <RouterLink
-                            v-if="c.unreadComments"
-                            v-tooltip.top="channelTip(c, t('projects.channelUnreadComments', { platform: channelLabel(c) }) + ' · ' + c.unreadComments + ' ' + t('words.unread', c.unreadComments))"
-                            :to="issuesTo(data, c.platform, true, 'comments')"
+                            v-if="unreadIssues(c)"
+                            v-tooltip.top="channelTip(c, t('projects.channelUnread', { platform: channelLabel(c) }) + ' · ' + unreadIssues(c) + ' ' + t('words.unread', unreadIssues(c)))"
+                            :to="issuesTo(data, c.platform, true)"
                             class="count unread mono"
-                          >{{ c.unreadComments }}</RouterLink>
-                        </template>
-                        <i
-                          v-if="channelTrouble(c.platform)"
-                          v-tooltip.top="channelTrouble(c.platform)"
-                          class="pi pi-exclamation-triangle warn"
-                        />
-                      </span>
+                          >{{ unreadIssues(c) }}</RouterLink>
+                          <!-- A mod page's comment thread: its own counters, deep-linked to the Comments page -->
+                          <template v-if="c.openComments || c.unreadComments">
+                            <RouterLink
+                              v-tooltip.top="channelTip(c, t('projects.channelComments', { platform: channelLabel(c) }) + ' · ' + (c.openComments ?? 0) + ' ' + t('words.open', c.openComments ?? 0))"
+                              :to="issuesTo(data, c.platform, false, 'comments')"
+                              class="count comments mono"
+                            ><i class="pi pi-comments" />{{ c.openComments ?? 0 }}</RouterLink>
+                            <RouterLink
+                              v-if="c.unreadComments"
+                              v-tooltip.top="channelTip(c, t('projects.channelUnreadComments', { platform: channelLabel(c) }) + ' · ' + c.unreadComments + ' ' + t('words.unread', c.unreadComments))"
+                              :to="issuesTo(data, c.platform, true, 'comments')"
+                              class="count unread mono"
+                            >{{ c.unreadComments }}</RouterLink>
+                          </template>
+                          <i
+                            v-if="channelTrouble(c.platform)"
+                            v-tooltip.top="channelTrouble(c.platform)"
+                            class="pi pi-exclamation-triangle warn"
+                          />
+                        </span>
+                      </template>
+                      <template
+                        v-for="c in channels(data)"
+                        v-else
+                        :key="c.id"
+                      >
+                        <span
+                          v-if="c.openComments || c.unreadComments || channelTrouble(c.platform)"
+                          class="chip channel"
+                          :class="{ trouble: !!channelTrouble(c.platform) }"
+                        >
+                          <template v-if="c.openComments || c.unreadComments">
+                            <RouterLink
+                              v-tooltip.top="channelTip(c, t('projects.channelComments', { platform: channelLabel(c) }) + ' · ' + (c.openComments ?? 0) + ' ' + t('words.open', c.openComments ?? 0))"
+                              :to="issuesTo(data, c.platform, false, 'comments')"
+                              class="count comments mono"
+                            ><i class="pi pi-comments" />{{ c.openComments ?? 0 }}</RouterLink>
+                            <RouterLink
+                              v-if="c.unreadComments"
+                              v-tooltip.top="channelTip(c, t('projects.channelUnreadComments', { platform: channelLabel(c) }) + ' · ' + c.unreadComments + ' ' + t('words.unread', c.unreadComments))"
+                              :to="issuesTo(data, c.platform, true, 'comments')"
+                              class="count unread mono"
+                            >{{ c.unreadComments }}</RouterLink>
+                          </template>
+                          <i
+                            v-if="channelTrouble(c.platform)"
+                            v-tooltip.top="channelTrouble(c.platform)"
+                            class="pi pi-exclamation-triangle warn"
+                          />
+                        </span>
+                      </template>
                       <button
                         v-if="!isModPlatform(data.platform) && (channels(data).length > 1 || hasMods)"
                         type="button"
@@ -554,6 +566,21 @@ const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.
                   :aria-label="t('projects.sync')"
                   :loading="!!rowSyncing[data.id]"
                   @click.stop="syncProject(data)"
+                />
+                <Button
+                  v-if="safeUrl(data.url)"
+                  v-tooltip.top="isModPlatform(data.platform) ? t('projects.openModPage') : t('projects.openRepo')"
+                  as="a"
+                  :href="safeUrl(data.url)"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  icon="pi pi-external-link"
+                  size="small"
+                  severity="secondary"
+                  text
+                  rounded
+                  :aria-label="isModPlatform(data.platform) ? t('projects.openModPage') : t('projects.openRepo')"
+                  @click.stop
                 />
                 <Button
                   v-if="canPublish(data)"
@@ -617,7 +644,7 @@ const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.
               class="num"
             >
               <template #body="{ data }: { data: Repo }">
-                <span class="mono muted">{{ data.closed }}</span>
+                <span class="mono muted">{{ closedIssues(data) }}</span>
               </template>
             </Column>
             <Column
@@ -728,70 +755,6 @@ const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.
                 >{{ relTime(data.lastSync ?? data.syncedAt) || t('common.never') }}</span>
               </template>
             </Column>
-
-            <template #expansion="{ data }: { data: Repo }">
-              <div class="expansion">
-                <div class="exp-stats">
-                  <div>
-                    <div class="exp-label">
-                      {{ t('projects.colOpen') }}
-                    </div><div class="exp-val mono">
-                      {{ openIssues(data) }}
-                    </div>
-                  </div>
-                  <div v-if="data.openComments">
-                    <div class="exp-label">
-                      {{ t('projects.colThreads') }}
-                    </div><div class="exp-val mono">
-                      {{ data.openComments }}
-                    </div>
-                  </div>
-                  <div>
-                    <div class="exp-label">
-                      {{ t('projects.colClosed') }}
-                    </div><div class="exp-val mono">
-                      {{ data.closed }}
-                    </div>
-                  </div>
-                  <div>
-                    <div class="exp-label">
-                      {{ t('projects.closedShare') }}
-                    </div><div class="exp-val mono">
-                      {{ closedShare(data) }}%
-                    </div>
-                  </div>
-                  <Button
-                    as="a"
-                    :href="safeUrl(data.url)"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    :label="isModPlatform(data.platform) ? t('projects.openModPage') : t('projects.openRepo')"
-                    icon="pi pi-external-link"
-                    size="small"
-                    severity="secondary"
-                    outlined
-                  />
-                </div>
-                <div class="exp-chart">
-                  <Skeleton
-                    v-if="repoStats[data.id] === 'loading'"
-                    height="180px"
-                  />
-                  <EmptyState
-                    v-else-if="repoStats[data.id] === 'error' || !repoStats[data.id]"
-                    icon="pi pi-chart-line"
-                    :title="t('projects.noStats')"
-                    compact
-                  />
-                  <EChart
-                    v-else
-                    :option="chart(data, repoStats[data.id] as Stats)"
-                    height="180px"
-                    :label="t('projects.weeklyFor', { name: data.name })"
-                  />
-                </div>
-              </div>
-            </template>
           </DataTable>
           <div
             v-if="listLoading && rows.length"
@@ -826,7 +789,7 @@ const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.
 }
 
 .table-panel {
-  overflow: hidden;
+  overflow-x: auto;
   container: projects / inline-size;
 }
 
@@ -1034,32 +997,6 @@ const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.
   font-size: calc(13px * var(--iw-fs, 1));
 }
 
-.expansion {
-  display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
-  gap: 24px;
-  padding: 8px 8px 8px 48px;
-}
-
-.exp-stats {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  align-items: flex-start;
-}
-
-.exp-label {
-  font-size: calc(11.5px * var(--iw-fs, 1));
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--iw-dimmed);
-}
-
-.exp-val {
-  font-size: calc(20px * var(--iw-fs, 1));
-  font-weight: 650;
-}
-
 :deep(.iw-projects .p-datatable-thead > tr > th) {
   font-size: calc(12px * var(--iw-fs, 1));
   font-weight: 500;
@@ -1069,12 +1006,12 @@ const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.
   background: var(--iw-surface);
 }
 
-:deep(.iw-projects .p-datatable-tbody > tr:not(.p-datatable-row-expansion):hover) {
-  background: var(--iw-hover);
+:deep(.iw-projects .p-datatable-tbody > tr) {
+  transition: background 150ms ease;
 }
 
-:deep(.iw-projects .p-datatable-row-expansion) {
-  background: var(--iw-bg);
+:deep(.iw-projects .p-datatable-tbody > tr:hover) {
+  background: var(--iw-hover);
 }
 
 :deep(.num) {
@@ -1112,13 +1049,6 @@ const closedShare = (r: Repo) => (r.open + r.closed ? Math.round((r.closed / (r.
 @container projects (width < 1000px) {
   :deep(.sync-col) {
     display: none;
-  }
-}
-
-@media (width <= 1023px) {
-  .expansion {
-    grid-template-columns: minmax(0, 1fr);
-    padding-left: 8px;
   }
 }
 </style>

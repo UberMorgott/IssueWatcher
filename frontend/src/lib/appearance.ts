@@ -13,7 +13,7 @@ import type { Appearance, Colors, Palette } from '../api/types'
 export type Theme = 'dark' | 'light'
 
 /** Effective light/dark after resolving mode "system". */
-export const theme = ref<Theme>(document.documentElement.classList.contains('dark') ? 'dark' : 'light')
+export const theme = ref<Theme>(typeof document !== 'undefined' && document.documentElement.classList.contains('dark') ? 'dark' : 'light')
 /** Bumped after every repaint: charts watch it and re-read the colours. */
 export const themeVersion = ref(0)
 /** Row height of the virtual Issues list (px): density × font scale. */
@@ -76,29 +76,44 @@ export function tokens(c: Colors, mode: Theme): Record<string, string> {
   const dark = mode === 'dark'
   const { accent, background: bg, surface, text } = c
   const onPrimary = contrast(accent, '#ffffff') >= contrast(accent, '#0b1017') ? '#ffffff' : '#0b1017'
-  // Muted text stays readable (AA 4.5:1 on the surface) whatever the custom colours.
-  let w = 0.38
-  let muted = mix(text, surface, w)
-  while (contrast(muted, surface) < 4.5 && w > 0.02) muted = mix(text, surface, (w -= 0.04))
+  const elevated = mix(surface, text, dark ? 0.06 : 0.045)
+  // Muted and dimmed text stay readable (WCAG AA >= 4.5:1 on both surface and elevated) for any custom colours.
+  const minContrast = (col: string) => Math.min(contrast(col, surface), contrast(col, elevated))
+  const pole = minContrast('#ffffff') > minContrast('#000000') ? '#ffffff' : '#000000'
+  const readableMix = (start: number, target = 4.5) => {
+    let w = start
+    let col = mix(text, surface, w)
+    while (w > 0 && minContrast(col) < target) {
+      w = Math.max(0, w - 0.02)
+      col = mix(text, surface, w)
+    }
+    for (let step = 0.02; step <= 1.001 && minContrast(col) < 4.5; step += 0.02) {
+      col = mix(text, pole, Math.min(1, step))
+    }
+    return col
+  }
+  const muted = readableMix(0.36, 5.2)
+  const dimmed = readableMix(0.52, 4.5)
   return {
     '--iw-bg': bg,
     '--iw-surface': surface,
-    '--iw-elevated': mix(surface, text, dark ? 0.06 : 0.045),
+    '--iw-elevated': elevated,
     '--iw-hover': mix(surface, text, dark ? 0.09 : 0.07),
     '--iw-border': mix(surface, text, dark ? 0.14 : 0.13),
     '--iw-border-strong': mix(surface, text, dark ? 0.22 : 0.21),
     '--iw-text': text,
     '--iw-muted': muted,
-    '--iw-dimmed': mix(text, surface, 0.55),
+    '--iw-dimmed': dimmed,
     '--iw-primary': accent,
     '--iw-primary-hover': mix(accent, dark ? '#ffffff' : '#000000', 0.18),
     '--iw-primary-soft': alpha(accent, dark ? 0.16 : 0.1),
     '--iw-on-primary': onPrimary,
+    '--iw-on-danger': dark ? '#0b1017' : '#ffffff',
     '--iw-chart-opened': accent,
   }
 }
 
-const media = window.matchMedia?.('(prefers-color-scheme: dark)')
+const media = typeof window !== 'undefined' ? window.matchMedia?.('(prefers-color-scheme: dark)') : undefined
 let current: Appearance | null = null
 let palettes: Palette[] = []
 

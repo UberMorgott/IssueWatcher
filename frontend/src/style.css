@@ -8,7 +8,7 @@
   --iw-border-strong: #3a4b5f;
   --iw-text: #ecf2f8;
   --iw-muted: #96a6b8;
-  --iw-dimmed: #6b7c8f;
+  --iw-dimmed: #8294a8;
   --iw-primary: #86a5ff;
   --iw-primary-hover: #a3bbff;
   --iw-primary-soft: rgb(134 165 255 / 14%);
@@ -19,6 +19,7 @@
   --iw-warn-soft: rgb(241 187 105 / 14%);
   --iw-danger: #f17e84;
   --iw-danger-soft: rgb(241 126 132 / 14%);
+  --iw-on-danger: #0b1017;
   --iw-chart-opened: #86a5ff;
   --iw-chart-closed: #48c992;
   --iw-shadow: 0 12px 32px rgb(0 0 0 / 45%);
@@ -48,8 +49,8 @@
   --iw-border: #d9e2ec;
   --iw-border-strong: #c3cfdc;
   --iw-text: #172331;
-  --iw-muted: #627386;
-  --iw-dimmed: #8a99aa;
+  --iw-muted: #4b5c6e;
+  --iw-dimmed: #5c6d7f;
   --iw-primary: #365fd3;
   --iw-primary-hover: #2a4fb8;
   --iw-primary-soft: rgb(54 95 211 / 10%);
@@ -60,6 +61,7 @@
   --iw-warn-soft: rgb(172 103 23 / 10%);
   --iw-danger: #c44350;
   --iw-danger-soft: rgb(196 67 80 / 10%);
+  --iw-on-danger: #fff;
   --iw-chart-opened: #426ddb;
   --iw-chart-closed: #18835d;
   --iw-shadow: 0 12px 32px rgb(23 35 49 / 14%);

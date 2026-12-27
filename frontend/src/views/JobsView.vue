@@ -165,7 +165,7 @@ function open(it: Row) {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page fill-page">
     <ListPage
       :resettable="anyFilter"
       :total="list.total.value"
@@ -348,16 +348,38 @@ function open(it: Row) {
   gap: 8px;
 }
 
+.fill-page {
+  width: 100%;
+  flex: 1 1 0;
+  min-height: 0;
+  padding-bottom: 20px;
+}
+
+.fill-page :deep(.list-page) {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
 .table-panel {
   position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 284px;
   overflow: hidden;
 }
 
 .vt {
   --cols: 150px minmax(0, 1fr) 120px 150px 44px 130px 80px;
+
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
 }
 
 .vt-head {
+  flex: none;
   display: grid;
   grid-template-columns: var(--cols);
   align-items: center;
@@ -378,7 +400,7 @@ function open(it: Row) {
 }
 
 .vt-body {
-  height: calc(100vh - 240px);
+  flex: 1 1 0;
   min-height: 240px;
   overflow-y: auto;
   overscroll-behavior: contain;

@@ -120,7 +120,7 @@ const outcome = computed(() => (live.value ? jobOutcome(live.value) : (props.ite
             class="t-meta"
           ><template v-if="ref_"><span :class="{ mono: !mod, kind: mod }">{{ ref_ }}</span> · </template><template v-if="outcome"><span
             class="outcome"
-            :class="outcome"
+            :class="outcome.replace(/_/g, '-')"
           >{{ t('jobs.outcome.' + outcome) }}</span> · </template>{{ thread ? t('issues.byWrote', { author, time: relTime(item.createdAt) }) : t('issues.byOpened', { author, time: relTime(item.createdAt) }) }}</span>
         </span>
       </span>
@@ -310,7 +310,7 @@ const outcome = computed(() => (live.value ? jobOutcome(live.value) : (props.ite
   color: var(--iw-danger);
 }
 
-.outcome.not_reproduced {
+.outcome.not-reproduced {
   color: var(--iw-muted);
 }
 

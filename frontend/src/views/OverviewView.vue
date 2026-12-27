@@ -11,12 +11,12 @@ import ConnectHero from '../components/ConnectHero.vue'
 import PlatformTiles from '../components/PlatformTiles.vue'
 import PlatformIcon from '../components/PlatformIcon.vue'
 import { api } from '../api/client'
-import type { Issue, Stats } from '../api/types'
+import type { Issue, Repo, Stats } from '../api/types'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '../stores/app'
 import { absTime, relTime, shortDay, shortRepo } from '../lib/format'
 import { cachedRef } from '../lib/cache'
-import { isModPlatform, repoPlatform } from '../lib/platforms'
+import { isModPlatform, platformName, repoPlatform } from '../lib/platforms'
 
 const app = useAppStore()
 const { t } = useI18n()
@@ -26,12 +26,16 @@ const stats = cachedRef<Stats | null>('overview.stats', null)
 const statsState = cachedRef<'loading' | 'ok' | 'unavailable' | 'error'>('overview.statsState', 'loading')
 const chartRepo = cachedRef<number | null>('overview.chartRepo', null)
 const repoStats = cachedRef<Stats | null>('overview.repoStats', null)
+const repoStatsState = ref<'idle' | 'loading' | 'ok' | 'error'>('idle')
 const attention = cachedRef<Issue[]>('overview.attention', [])
 const recent = cachedRef<Issue[]>('overview.recent', [])
 const listsLoading = cachedRef('overview.listsLoading', true)
 
+let statsGen = 0
 async function loadStats() {
+  const gen = ++statsGen
   const r = await api.stats()
+  if (gen !== statsGen) return
   if (r.ok) {
     stats.value = r.data
     statsState.value = 'ok'
@@ -48,19 +52,34 @@ async function retryStats() {
   }
 }
 
+let repoStatsGen = 0
 async function loadRepoStats() {
-  if (!chartRepo.value) {
+  const id = chartRepo.value
+  const gen = ++repoStatsGen
+  if (!id) {
     repoStats.value = null
+    repoStatsState.value = 'idle'
     return
   }
-  const r = await api.stats(chartRepo.value)
-  repoStats.value = r.ok ? r.data : null
+  repoStatsState.value = 'loading'
+  const r = await api.stats(id)
+  if (gen !== repoStatsGen || id !== chartRepo.value) return
+  if (r.ok) {
+    repoStats.value = r.data
+    repoStatsState.value = 'ok'
+  } else {
+    repoStats.value = null
+    repoStatsState.value = 'error'
+  }
 }
 
 const ATTENTION = 6
 const attentionTotal = cachedRef('overview.attentionTotal', 0)
+let listsGen = 0
 async function loadLists() {
+  const gen = ++listsGen
   const [a, b] = await Promise.all([api.issues({ unread: true, state: 'all', limit: ATTENTION }), api.issues({ state: 'all', limit: 8 })])
+  if (gen !== listsGen) return
   attention.value = a.ok ? a.data.items : []
   attentionTotal.value = a.ok ? (a.data.total ?? a.data.items.length) : 0
   recent.value = b.ok ? b.data.items : []
@@ -68,7 +87,12 @@ async function loadLists() {
 }
 
 function loadAll() {
-  if (app.onboarding) return
+  if (app.onboarding) {
+    statsGen++
+    listsGen++
+    repoStatsGen++
+    return
+  }
   void loadStats()
   void loadLists()
   void loadRepoStats()
@@ -81,19 +105,68 @@ watch(chartRepo, loadRepoStats)
 const showHero = computed(() => app.onboarding)
 /** Mod pages synced: unread comments get their own counter (and link) beside unread issues. */
 const hasComments = computed(() => app.repos.some((r) => isModPlatform(r.platform)))
-const shown = computed(() => repoStats.value ?? stats.value)
+const shown = computed(() => (chartRepo.value ? repoStats.value : stats.value))
+const chartState = computed(() => (chartRepo.value ? (repoStatsState.value === 'idle' ? 'loading' : repoStatsState.value) : statsState.value))
+const repoById = computed(() => new Map(app.repos.map((r) => [r.id, r])))
+/** Projects grouped by head (linked mod pages folded into their head project, matching Projects/Issues). */
+const groupedRepos = computed(() => {
+  const byId = repoById.value
+  const heads = app.repos.filter((r) => !r.linkedTo || !byId.has(r.linkedTo))
+  const membersOf = new Map<number, Repo[]>()
+  for (const r of app.repos) {
+    if (r.linkedTo && byId.has(r.linkedTo)) {
+      const list = membersOf.get(r.linkedTo)
+      if (list) list.push(r)
+      else membersOf.set(r.linkedTo, [r])
+    }
+  }
+  return heads.map((h) => {
+    const members = membersOf.get(h.id) ?? []
+    const open = h.open + members.reduce((n, m) => n + m.open, 0)
+    const openComments = (h.openComments ?? 0) + members.reduce((n, m) => n + (m.openComments ?? 0), 0)
+    return { id: h.id, name: h.name, platform: h.platform, open, openComments }
+  })
+})
 /** Projects as the Projects page counts them: a group of linked pages is one project. */
-const projectCount = computed(() => app.repos.filter((r) => !r.linkedTo).length)
+const projectCount = computed(() => groupedRepos.value.length)
 // Issues and bug reports only: comment threads have their own tile and chart series.
 const closed26 = computed(() => stats.value?.weekly.reduce((n, w) => n + w.closed, 0) ?? null)
 const opened26 = computed(() => stats.value?.weekly.reduce((n, w) => n + w.opened, 0) ?? null)
-const repoOptions = computed(() => [
-  { label: t('overview.allProjects'), value: null as number | null, platform: '' },
-  ...app.repos.map((r) => ({ label: r.name, value: r.id as number | null, platform: r.platform })),
-])
+const repoOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const r of groupedRepos.value) counts.set(r.name, (counts.get(r.name) ?? 0) + 1)
+  const opts = groupedRepos.value.map((r) => ({
+    label: (counts.get(r.name) ?? 0) > 1 ? `${r.name} (${platformName(r.platform)})` : r.name,
+    value: r.id as number | null,
+    platform: r.platform,
+  }))
+  return [{ label: t('overview.allProjects'), value: null as number | null, platform: '' }, ...opts]
+})
+// Keep chartRepo aligned with grouped head projects so deleted or newly-linked
+// child ids never linger or diverge from the Select label.
+watch(
+  [() => app.reposLoaded, () => app.repos, chartRepo],
+  () => {
+    if (!app.reposLoaded || chartRepo.value === null) return
+    const cur = repoById.value.get(chartRepo.value)
+    if (!cur) {
+      chartRepo.value = null
+      return
+    }
+    let head = cur
+    const seen = new Set<number>([head.id])
+    while (head.linkedTo && repoById.value.has(head.linkedTo) && !seen.has(head.linkedTo)) {
+      seen.add(head.linkedTo)
+      head = repoById.value.get(head.linkedTo)!
+    }
+    if (head.id !== chartRepo.value) chartRepo.value = head.id
+    else if (!groupedRepos.value.some((r) => r.id === chartRepo.value)) chartRepo.value = null
+  },
+  { immediate: true },
+)
 const selectedChartRepo = computed(() => repoOptions.value.find((o) => o.value === chartRepo.value))
 const topRepos = computed(() =>
-  [...app.repos]
+  groupedRepos.value
     .filter((r) => r.open > 0)
     .sort((a, b) => b.open - a.open)
     .slice(0, 8),
@@ -111,7 +184,7 @@ const weeklyOption = computed(() => {
     legend: { top: 0, right: 0, icon: 'roundRect', itemWidth: 10, itemHeight: 10, textStyle: { color: c.muted } },
     tooltip: {
       trigger: 'axis',
-      axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(134,165,255,0.06)' } },
+      axisPointer: { type: 'shadow', shadowStyle: { color: c.primarySoft, opacity: 0.45 } },
       backgroundColor: c.surface,
       borderColor: c.border,
       textStyle: { color: c.text },
@@ -138,9 +211,16 @@ const escHtml = (s: string) => s.replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<'
 
 /** Open items per project, split by kind: issues (incl. bug reports) and mod page comment threads. */
 const reposOption = computed(() => {
+  const shortCounts = new Map<string, number>()
+  for (const r of topRepos.value) {
+    const s = isModPlatform(r.platform) ? r.name : shortRepo(r.name)
+    shortCounts.set(s, (shortCounts.get(s) ?? 0) + 1)
+  }
   const rows = [...topRepos.value].reverse().map((r) => {
+    const short = isModPlatform(r.platform) ? r.name : shortRepo(r.name)
+    const name = (shortCounts.get(short) ?? 0) > 1 ? (isModPlatform(r.platform) ? `${r.name} (${platformName(r.platform)})` : r.name) : short
     const comments = r.openComments ?? 0
-    return { name: shortRepo(r.name), issues: r.open - comments, comments, total: r.open }
+    return { name, issues: r.open - comments, comments, total: r.open }
   })
   const names = { issues: t('overview.issuesSeries'), comments: t('overview.commentsSeries'), total: t('overview.totalSeries') }
   const withComments = hasComments.value
@@ -310,10 +390,10 @@ function activityPath(event: string, kind?: string) {
           </div>
           <div class="panel-body">
             <EmptyState
-              v-if="statsState === 'unavailable' || statsState === 'error'"
+              v-if="chartState === 'unavailable' || chartState === 'error'"
               icon="pi pi-chart-bar"
-              :title="statsState === 'unavailable' ? t('overview.statsUnavailable') : t('overview.statsError')"
-              :text="statsState === 'unavailable' ? t('overview.statsHint') : t('overview.statsErrorText')"
+              :title="chartState === 'unavailable' ? t('overview.statsUnavailable') : t('overview.statsError')"
+              :text="chartState === 'unavailable' ? t('overview.statsHint') : t('overview.statsErrorText')"
               compact
             >
               <Button
@@ -326,7 +406,7 @@ function activityPath(event: string, kind?: string) {
               />
             </EmptyState>
             <Skeleton
-              v-else-if="statsState === 'loading'"
+              v-else-if="chartState === 'loading'"
               height="300px"
             />
             <EChart
@@ -496,8 +576,15 @@ function activityPath(event: string, kind?: string) {
               @click="app.syncNow()"
             />
           </EmptyState>
+          <EmptyState
+            v-else-if="app.reposLoaded && !topRepos.length"
+            icon="pi pi-check"
+            :title="t('issues.noOpen')"
+            :text="t('issues.nothingOpen')"
+            compact
+          />
           <EChart
-            v-else-if="app.repos.length"
+            v-else-if="topRepos.length"
             :option="reposOption"
             :height="Math.max(120, topRepos.length * 34) + 'px'"
             :label="t('overview.perProjectLabel')"
@@ -573,7 +660,8 @@ function activityPath(event: string, kind?: string) {
   margin: 0 -10px;
   border-radius: 8px;
   color: var(--iw-text);
-  transition: background 120ms ease;
+  cursor: pointer;
+  transition: background 150ms ease;
 }
 
 .row-link:hover {

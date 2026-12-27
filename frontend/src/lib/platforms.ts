@@ -17,9 +17,9 @@ export const platformName = (id: string) => PLATFORM_NAMES[id] ?? id
 /** Mod platforms: their projects are mod pages, linked to a GitHub code project. */
 export const isModPlatform = (id: string) => !!id && id !== 'github'
 
-/** Items that support the local «Решено» flag (comment threads not closed on the portal, plus Factorio bugs). */
+/** Items that support the local «Решено» flag (not closed on the platform: any comment thread, open item, or locally resolved item). */
 export const canLocalResolve = (it: { kind: string; platform?: string; state?: string; resolved?: boolean; closedAt?: string }) =>
-  (it.kind === 'comment' && !it.closedAt) || (it.kind === 'bug' && it.platform === 'factorio' && (it.state === 'open' || !!it.resolved))
+  !it.closedAt && (it.kind === 'comment' || it.state === 'open' || !!it.resolved)
 
 export const ITEM_KINDS: ItemKind[] = ['issue', 'comment', 'bug']
 

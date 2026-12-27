@@ -50,11 +50,13 @@ defineProps<{ label: string; value: number | string | null; icon: string; tone?:
 }
 
 .stat.link {
-  transition: border-color 120ms ease;
+  cursor: pointer;
+  transition: border-color 150ms ease, background 150ms ease;
 }
 
 .stat.link:hover {
   border-color: var(--iw-border-strong);
+  background: var(--iw-hover);
   color: var(--iw-text);
 }
 
@@ -107,6 +109,7 @@ defineProps<{ label: string; value: number | string | null; icon: string; tone?:
   line-height: 38px;
   font-weight: 650;
   font-family: var(--iw-font);
+  font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
 }
 

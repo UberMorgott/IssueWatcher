@@ -255,6 +255,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.clearInterval(flashTimer)
   stopLive?.()
   channel?.close()
 })
@@ -479,6 +480,8 @@ const shortcuts = computed(() => [
 
 <style scoped>
 .shell {
+  --iw-side-offset: var(--iw-sidebar);
+
   display: grid;
   grid-template-columns: var(--iw-sidebar) minmax(0, 1fr);
   min-height: 100%;
@@ -486,7 +489,24 @@ const shortcuts = computed(() => [
 }
 
 .shell.collapsed {
+  --iw-side-offset: var(--iw-sidebar-collapsed);
+
   grid-template-columns: var(--iw-sidebar-collapsed) minmax(0, 1fr);
+}
+
+.shell:has(.fill-page) {
+  height: 100dvh;
+}
+
+.shell:has(.fill-page) .shell-main {
+  min-height: 0;
+}
+
+.shell:has(.fill-page) .shell-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .shell-side {
@@ -692,6 +712,8 @@ kbd {
 @media (width <= 899px) {
   .shell,
   .shell.collapsed {
+    --iw-side-offset: 0px;
+
     grid-template-columns: minmax(0, 1fr);
   }
 

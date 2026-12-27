@@ -1036,6 +1036,7 @@ async function doLogout(id: CardId, forget: boolean, platform: string) {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
 .qr-box {
   display: flex;
   align-items: center;

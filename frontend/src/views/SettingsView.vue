@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, defineComponent, h, type AsyncComponentLoader, type Component } from 'vue'
+import { computed, defineAsyncComponent, defineComponent, h, watch, type AsyncComponentLoader, type Component } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import Skeleton from 'primevue/skeleton'
@@ -37,7 +37,13 @@ const SECTIONS: { id: string; icon: string; view?: Component; link?: string }[] 
 ]
 
 const current = computed(() => SECTIONS.find((s) => s.id === props.section && s.view) ?? SECTIONS[0])
-if (props.section && !SECTIONS.some((s) => s.id === props.section && s.view)) void router.replace('/settings/general')
+watch(
+  () => props.section,
+  (sec) => {
+    if (sec && !SECTIONS.some((s) => s.id === sec && s.view)) void router.replace('/settings/general')
+  },
+  { immediate: true },
+)
 
 useCrumbs(() => [
   { label: t('nav.settings'), to: '/settings' },

@@ -5,9 +5,7 @@ import PlatformIcon from './PlatformIcon.vue'
 import { useAppStore } from '../stores/app'
 import { platformName } from '../lib/platforms'
 
-// Overview: one tile per mod platform with its real counts (comment threads
-// waiting for an answer, open bug reports, unread, mod pages) and account state.
-// A tile opens the platform's comment threads; a switched-off one its card.
+// Overview: compact platform connection/health strip with quick links (totals live in KPI cards and Top projects).
 const app = useAppStore()
 const { t } = useI18n()
 
@@ -15,16 +13,20 @@ const tiles = computed(() =>
   (['nexus', 'curseforge', 'factorio', 'steam'] as const).map((id) => {
     const repos = app.repos.filter((r) => r.platform === id)
     const st = app.platforms.find((p) => p.id === id)
+    const state = st?.state ?? 'disabled'
+    const on = !!st?.enabled || repos.length > 0
+    const readOnly = state === 'connected' && st?.session === 'none'
+    const bad = on && ['relogin', 'error', 'signed_out'].includes(state)
+    const tone = !on ? 'off' : bad ? 'bad' : readOnly ? 'warn' : state === 'connected' ? 'ok' : 'idle'
     return {
       id,
       name: platformName(id),
       projects: repos.length,
-      waiting: repos.reduce((n, r) => n + (r.openComments ?? 0), 0),
-      bugs: repos.reduce((n, r) => n + r.open - (r.openComments ?? 0), 0),
-      unread: repos.reduce((n, r) => n + r.unread, 0),
-      state: st?.state ?? 'disabled',
-      readOnly: st?.state === 'connected' && st.session === 'none',
-      on: !!st?.enabled || repos.length > 0,
+      state,
+      readOnly,
+      on,
+      bad,
+      tone,
     }
   }),
 )
@@ -35,103 +37,152 @@ const tiles = computed(() =>
     <RouterLink
       v-for="p in tiles"
       :key="p.id"
-      :to="p.on ? { name: 'comments', query: { source: p.id } } : '/connections'"
+      :to="p.on && !p.bad ? { name: 'comments', query: { source: p.id } } : '/connections'"
       class="p-tile panel"
       :class="{ off: !p.on }"
     >
       <PlatformIcon
         :platform="p.id"
-        :size="36"
+        :size="30"
         tile
       />
       <div class="t-main">
-        <div class="t-name">
-          {{ p.name }}
+        <div class="t-head">
+          <span class="t-name">{{ p.name }}</span>
+          <span
+            class="t-state"
+            :class="p.tone"
+          ><span class="t-dot" />{{ !p.on ? t('platforms.setUp') : p.readOnly ? t('platforms.readOnlyShort') : t('platforms.state.' + p.state) }}</span>
         </div>
-        <div
-          v-if="p.on"
-          class="t-facts"
-        >
-          <span><b class="mono">{{ p.waiting }}</b> {{ t('platforms.waiting', p.waiting) }}</span>
-          <span v-if="p.bugs"><b class="mono">{{ p.bugs }}</b> {{ t('platforms.openBugs', p.bugs) }}</span>
-          <span v-if="p.unread"><span class="unread-dot" /> <b class="mono">{{ p.unread }}</b> {{ t('platforms.unread', p.unread) }}</span>
-          <span class="muted"><b class="mono">{{ p.projects }}</b> {{ t('platforms.projects', p.projects) }}</span>
-        </div>
-        <div
-          v-else
-          class="muted t-facts"
-        >
-          {{ t('platforms.off') }}
+        <div class="t-sub">
+          <template v-if="p.on">
+            <b class="mono">{{ p.projects }}</b> {{ t('platforms.projects', p.projects) }}
+          </template>
+          <template v-else>
+            {{ t('platforms.off') }}
+          </template>
         </div>
       </div>
-      <span
-        class="t-state"
-        :class="{ ok: p.on && p.state === 'connected' && !p.readOnly, bad: p.on && ['relogin', 'error', 'signed_out'].includes(p.state) }"
-      >{{ !p.on ? t('platforms.setUp') : p.readOnly ? t('platforms.readOnlyShort') : t('platforms.state.' + p.state) }}</span>
+      <i
+        class="pi pi-angle-right t-arrow"
+        aria-hidden="true"
+      />
     </RouterLink>
   </div>
 </template>
 
 <style scoped>
-/* Four tiles: one row when wide, 2 × 2 below. */
+/* Four compact tiles: one row when wide, 2 × 2 below. */
 .platforms {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
+  gap: 12px;
 }
 
 .p-tile {
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 16px 18px;
+  gap: 12px;
+  padding: 12px 14px;
   color: var(--iw-text);
+  cursor: pointer;
+  transition: border-color 150ms ease, background 150ms ease;
 }
 
 .p-tile:hover {
   border-color: var(--iw-border-strong);
+  background: var(--iw-hover);
   color: var(--iw-text);
 }
 
 .p-tile.off {
-  opacity: 0.8;
+  opacity: 0.78;
 }
 
 .t-main {
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.t-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .t-name {
   font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.t-facts {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
-  font-size: calc(12.5px * var(--iw-fs, 1));
+.t-sub {
+  font-size: calc(12px * var(--iw-fs, 1));
   color: var(--iw-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.t-facts b {
+.t-sub b {
   color: var(--iw-text);
 }
 
 .t-state {
-  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: calc(11.5px * var(--iw-fs, 1));
   color: var(--iw-muted);
   white-space: nowrap;
+}
+
+.t-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--iw-dimmed);
+  flex: none;
 }
 
 .t-state.ok {
   color: var(--iw-success);
 }
 
+.t-state.ok .t-dot {
+  background: var(--iw-success);
+}
+
+.t-state.warn {
+  color: var(--iw-warn);
+}
+
+.t-state.warn .t-dot {
+  background: var(--iw-warn);
+}
+
 .t-state.bad {
   color: var(--iw-danger);
+}
+
+.t-state.bad .t-dot {
+  background: var(--iw-danger);
+}
+
+.t-arrow {
+  flex: none;
+  font-size: calc(13px * var(--iw-fs, 1));
+  color: var(--iw-dimmed);
+  transition: color 150ms ease;
+}
+
+.p-tile:hover .t-arrow {
+  color: var(--iw-text);
 }
 
 @media (width <= 1439px) {

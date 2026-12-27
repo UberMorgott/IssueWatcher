@@ -166,8 +166,8 @@ const active = (match: string[]) => {
   flex: none;
   border-radius: 10px;
   color: var(--iw-on-primary);
-  background: linear-gradient(135deg, var(--iw-primary), #b58cfa);
-  box-shadow: 0 4px 14px rgb(134 165 255 / 30%);
+  background: linear-gradient(135deg, var(--iw-primary), color-mix(in srgb, var(--iw-primary) 72%, var(--iw-text)));
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--iw-primary) 30%, transparent);
 }
 
 .version {

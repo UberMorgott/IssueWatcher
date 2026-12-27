@@ -407,7 +407,7 @@ function project(e: AutopilotEvent) {
   border-radius: 999px;
   font-size: calc(11px * var(--iw-fs, 1));
   font-weight: 600;
-  color: #fff;
+  color: var(--iw-on-danger);
   background: var(--iw-danger);
 }
 

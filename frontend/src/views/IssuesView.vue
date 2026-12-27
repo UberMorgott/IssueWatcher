@@ -46,7 +46,7 @@ const SKELETON_ROWS = 6
 
 // Filters live in the URL so a filtered view can be bookmarked and survives reloads.
 const str = (v: unknown) => (typeof v === 'string' ? v : '')
-const stateValues = computed(() => (isComments.value ? ['open', 'resolved', 'all'] : ['open', 'closed', 'all']))
+const stateValues = computed(() => (isComments.value ? ['open', 'resolved', 'all'] : ['open', 'closed', 'resolved', 'all']))
 const filters = computed(() => ({
   preset: props.preset,
   source: str(route.query.source),
@@ -147,6 +147,7 @@ async function keepAnchor(deltaRows: number) {
 }
 
 function reload(restore?: ListPosition) {
+  countsGen++
   list.reset()
   newAbove.value = 0
   cursor.value = -1
@@ -307,6 +308,7 @@ const stateOptions = computed(() =>
     : [
         { label: t('issues.open'), value: 'open' },
         { label: t('issues.closed'), value: 'closed' },
+        { label: t('comments.resolvedFilter'), value: 'resolved' },
         { label: t('issues.all'), value: 'all' },
       ],
 )
@@ -326,9 +328,13 @@ function reset() {
 
 /** Header counters from the server for the active filters (all but state / unread). */
 const counts = computed(() => ({ resolved: 0, ...(list.counts.value ?? { open: 0, closed: 0, unread: 0 }) }))
+let countsGen = 0
 /** Re-reads the counters (a read or a sync changed them; the head refresh may not run). */
 async function refreshCounts() {
+  const gen = ++countsGen
+  const key = positionKey()
   const r = await api.issues({ ...query(), limit: 1 })
+  if (gen !== countsGen || key !== positionKey()) return
   if (r.ok && r.data.counts) list.counts.value = r.data.counts
 }
 /** Counter above that already shows the list size for the current state filter (the total is then not repeated). */
@@ -373,6 +379,22 @@ async function bulk(action: 'read' | 'unread' | 'resolve' | 'reopen') {
   if (action === 'read' || action === 'unread') {
     const unread = action === 'unread'
     items.value = items.value.map((it) => (sel.has(it.id) && it.unread !== unread && (!unread || it.state === 'open') ? { ...it, unread } : it))
+  } else if (r.data.changed > 0) {
+    const resolving = action === 'resolve'
+    const drops = resolving
+      ? filters.value.state === 'open' || filters.value.unread
+      : filters.value.state === 'resolved' || (!isComments.value && filters.value.state === 'closed')
+    if (drops) {
+      const before = items.value.length
+      items.value = items.value.filter((it) => !sel.has(it.id))
+      if (list.total.value !== null) list.total.value = Math.max(0, list.total.value - (before - items.value.length))
+    } else {
+      items.value = items.value.map((it) =>
+        sel.has(it.id) ? { ...it, resolved: resolving, state: resolving ? 'closed' : isComments.value ? it.state : 'open', ...(resolving ? { unread: false } : {}) } : it,
+      )
+    }
+    list.save()
+    void refreshCounts()
   }
   const doneKey = action === 'reopen' && !isComments.value ? 'reopenIssue' : action
   toast.add({ severity: 'success', summary: t('issues.bulkDone.' + doneKey, { n: r.data.changed }), life: 3000 })
@@ -467,6 +489,7 @@ onMounted(() => {
   if (route.query.focus) focusSearch()
 })
 onBeforeUnmount(() => {
+  window.clearTimeout(searchTimer)
   rememberPosition(positionKey(), { top: scroller()?.scrollTop ?? 0, cursor: cursor.value })
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('iw:focus-search', focusSearch)
@@ -474,7 +497,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page">
+  <div
+    class="page"
+    :class="{ 'fill-page': !app.onboarding }"
+  >
     <div
       v-if="!app.onboarding"
       class="page-head"
@@ -488,6 +514,7 @@ onBeforeUnmount(() => {
         <template v-else>
           <span class="counter"><span class="c-dot open" /> <b class="mono">{{ counts.open }}</b> {{ t('words.open', counts.open) }}</span>
           <span class="counter"><span class="c-dot closed" /> <b class="mono">{{ counts.closed }}</b> {{ t('words.closed', counts.closed) }}</span>
+          <span class="counter"><i class="pi pi-check" /> <b class="mono">{{ counts.resolved }}</b> {{ t('words.resolved', counts.resolved) }}</span>
         </template>
         <span class="counter"><span class="unread-dot" /> <b class="mono">{{ counts.unread }}</b> {{ t('words.unread', counts.unread) }}</span>
       </div>
@@ -734,13 +761,14 @@ onBeforeUnmount(() => {
           <Button
             :label="t('issues.sendToAgent')"
             icon="pi pi-sparkles"
+            :severity="isComments && resolvable.length > 0 && !allResolved ? 'secondary' : undefined"
             @click="dispatchOpen = true"
           />
           <Button
             v-if="resolvable.length > 0"
             :label="allResolved ? (isComments ? t('comments.reopen') : t('item.reopen')) : t('comments.resolve')"
             :icon="allResolved ? 'pi pi-undo' : 'pi pi-check'"
-            severity="secondary"
+            :severity="allResolved ? 'secondary' : isComments ? undefined : 'success'"
             :disabled="busy"
             @click="bulk(allResolved ? 'reopen' : 'resolve')"
           />
@@ -817,16 +845,39 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
+.fill-page {
+  width: 100%;
+  flex: 1 1 0;
+  min-height: 0;
+  padding-bottom: 20px;
+}
+
+.fill-page :deep(.list-page) {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
 .table-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 284px;
   overflow: hidden;
 }
 
 /* Virtual list: header + scroll body share one grid; every row is --row high. */
 .vt {
   --cols: 2.25rem minmax(0, 1fr) 220px 190px 110px 120px;
+
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
 }
 
 .vt-head {
+  flex: none;
   display: grid;
   grid-template-columns: var(--cols);
   align-items: center;
@@ -855,7 +906,7 @@ onBeforeUnmount(() => {
 }
 
 .vt-body {
-  height: calc(100vh - 300px);
+  flex: 1 1 0;
   min-height: 240px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -864,10 +915,6 @@ onBeforeUnmount(() => {
 .vt-space {
   position: relative;
   width: 100%;
-}
-
-.table-panel {
-  position: relative;
 }
 
 .new-pill {
@@ -893,18 +940,22 @@ onBeforeUnmount(() => {
 
 .bulk {
   position: fixed;
-  left: 50%;
+  left: calc(50vw + var(--iw-side-offset, 0px) / 2);
   bottom: 24px;
   z-index: 30;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  justify-content: center;
+  gap: 8px 10px;
+  max-width: calc(100vw - var(--iw-side-offset, 0px) - 32px);
   padding: 10px 12px 10px 18px;
   transform: translateX(-50%);
   border-radius: 14px;
   background: var(--iw-elevated);
   border: 1px solid var(--iw-border-strong);
   box-shadow: var(--iw-shadow);
+  transition: left 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 .bulk-count {
@@ -944,7 +995,8 @@ onBeforeUnmount(() => {
 }
 
 @media (width <= 767px) {
-  .vt {
+  .vt,
+  .vt.no-labels {
     --cols: 2.25rem minmax(0, 1fr) 100px;
   }
 

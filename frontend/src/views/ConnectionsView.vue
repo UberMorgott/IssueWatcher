@@ -22,7 +22,8 @@ const settings = useSettingsStore()
 const secretsDir = computed(() => (settings.doc?.info.dataDir ? settings.doc.info.dataDir + '\\secrets' : 'data\\secrets'))
 
 const gh = computed(() => app.github)
-const openTotal = computed(() => app.repos.reduce((n, r) => n + r.open, 0))
+const ghRepos = computed(() => app.repos.filter((r) => r.platform === 'github'))
+const openTotal = computed(() => ghRepos.value.reduce((n, r) => n + r.open - (r.openComments ?? 0), 0))
 const ghState = computed(() => {
   const p = gh.value
   if (!app.authLoaded) return { tone: 'off', text: t('connections.checking') }
@@ -146,7 +147,7 @@ function disconnect() {
             </div>
           </div>
           <div class="facts">
-            <span><b class="mono">{{ app.repos.length }}</b> {{ t('words.repositories', app.repos.length) }}</span>
+            <span><b class="mono">{{ ghRepos.length }}</b> {{ t('words.repositories', ghRepos.length) }}</span>
             <span><b class="mono">{{ openTotal }}</b> {{ t('words.openIssues', openTotal) }}</span>
           </div>
         </template>

@@ -11,7 +11,7 @@ import LabelTag from '../components/LabelTag.vue'
 import MarkdownBody from '../components/MarkdownBody.vue'
 import PlatformIcon from '../components/PlatformIcon.vue'
 import { api } from '../api/client'
-import type { IssueDetail, Job, JobFlow } from '../api/types'
+import type { Comment, IssueDetail, Job, JobFlow } from '../api/types'
 import SplitButton from 'primevue/splitbutton'
 import JobBadge from '../components/JobBadge.vue'
 import JobProgress from '../components/JobProgress.vue'
@@ -41,6 +41,20 @@ const errorText = ref('')
 const reply = ref('')
 const sending = ref(false)
 const replyError = ref('')
+/** A reply whose outcome is unknown: the composer is locked while the item is checked for it. */
+const unsure = ref(false)
+const UNSURE_CHECKS = 18 // × 5 s
+let unsureGen = 0
+let unsureTimer: number | undefined
+let unsureResolve: (() => void) | undefined
+function cancelUnsure() {
+  unsureGen++
+  window.clearTimeout(unsureTimer)
+  unsureTimer = undefined
+  unsureResolve?.()
+  unsureResolve = undefined
+  unsure.value = false
+}
 
 // Generation guard: only the newest load may write the page (a late answer for
 // the previous item, or an older quiet refresh, is dropped).
@@ -95,9 +109,12 @@ watch(sentinel, (el) => {
 })
 onBeforeUnmount(() => observer?.disconnect())
 
+let unmounted = false
 watch(
   () => props.id,
   () => {
+    cancelUnsure()
+    sending.value = false
     comments.reset()
     keptUnread = false
     // The reply draft belongs to the item it was typed for.
@@ -121,6 +138,8 @@ watch(item, (it) => {
   if (it) document.title = 'IssueWatcher · ' + t('title.itemKind.' + it.kind)
 })
 onBeforeUnmount(() => {
+  unmounted = true
+  cancelUnsure()
   currentItemKind.value = ''
 })
 
@@ -242,19 +261,40 @@ useCrumbs(() => {
   ]
 })
 
+const normBody = (s: string) => s.trim().replace(/\s+/g, ' ')
+const plainBB = (s: string) => s.replace(/\[\/?[A-Za-z*][A-Za-z0-9*]*(?:=[^\]\n]*)?\]/g, '')
+const sameReplyBody = (got: string, sent: string) => normBody(got) === normBody(sent) || normBody(got) === normBody(plainBB(sent))
+
+async function fetchAllComments(id: number, gen: number): Promise<Comment[] | null> {
+  const all: Comment[] = []
+  let cursor = ''
+  for (;;) {
+    const res = await api.comments(id, cursor, 1000)
+    if (unmounted || gen !== unsureGen || String(id) !== props.id) return null
+    if (!res.ok) return null
+    all.push(...res.data.items)
+    if (!res.data.more || !res.data.nextCursor) return all
+    cursor = res.data.nextCursor
+  }
+}
+
 async function send() {
   const it = item.value
   const body = reply.value.trim()
   if (!it || !body || sending.value || unsure.value || tooLong.value) return
+  const gen = unsureGen
+  const sentAt = Date.now()
+  const beforeIds = new Set(comments.items.value.map((c) => c.id))
+  const allLoaded = comments.done.value
   sending.value = true
   replyError.value = ''
   const r = await api.reply(it.id, body)
-  sending.value = false
-  const here = String(it.id) === props.id // still on the item the reply went to
+  const here = !unmounted && gen === unsureGen && String(it.id) === props.id // still on the item the reply went to
+  if (here) sending.value = false
   if (r.ok && r.status === 202) {
     // Sent once, not found on read-back: never re-sent; the server syncs the
     // project and the reply attaches to the item if it is there.
-    await confirmUnsure(it, body)
+    if (here) await confirmUnsure(it, body, beforeIds, allLoaded, sentAt)
     return
   }
   if (!r.ok) {
@@ -274,29 +314,49 @@ async function send() {
   toast.add({ severity: 'success', summary: t('item.replyPosted'), detail: itemRef(it), life: 3000 })
 }
 
-/** A reply whose outcome is unknown: the composer is locked while the item is checked for it. */
-const unsure = ref(false)
-const UNSURE_CHECKS = 18 // × 5 s
-async function confirmUnsure(it: IssueDetail, body: string) {
+async function confirmUnsure(it: IssueDetail, body: string, beforeIds: Set<string>, allLoaded: boolean, sentAt: number) {
+  cancelUnsure()
+  const gen = unsureGen
   unsure.value = true
+  const expectedAuthors = new Set([account.value, selfName.value].map((s) => s.trim().toLowerCase()).filter(Boolean))
+  const matchesReply = (c: Comment, i: number) => {
+    if (beforeIds.has(c.id)) return false
+    if (!allLoaded && i < it.comments && (!c.createdAt || Date.parse(c.createdAt) < sentAt - 5 * 60_000)) return false
+    if (!c.mine && expectedAuthors.size && !expectedAuthors.has(c.author.trim().toLowerCase())) return false
+    return sameReplyBody(c.body, body)
+  }
   try {
     for (let i = 0; i < UNSURE_CHECKS; i++) {
-      await new Promise((ok) => setTimeout(ok, 5000))
+      await new Promise<void>((ok) => {
+        unsureResolve = ok
+        unsureTimer = window.setTimeout(() => {
+          unsureResolve = undefined
+          ok()
+        }, 5000)
+      })
+      if (unmounted || gen !== unsureGen || String(it.id) !== props.id) return
       const r = await api.issue(it.id)
-      if (r.ok && r.data.comments > it.comments) {
-        if (String(it.id) === props.id) {
+      if (unmounted || gen !== unsureGen || String(it.id) !== props.id) return
+      if (r.ok && (r.data.comments > it.comments || r.data.updatedAt !== it.updatedAt)) {
+        const all = await fetchAllComments(it.id, gen)
+        if (unmounted || gen !== unsureGen || String(it.id) !== props.id) return
+        if (all?.some(matchesReply)) {
           item.value = r.data
           if (comments.done.value) void comments.loadTail()
           if (reply.value.trim() === body) reply.value = ''
+          toast.add({ severity: 'success', summary: t('item.replyPosted'), detail: itemRef(it), life: 3000 })
+          return
         }
-        toast.add({ severity: 'success', summary: t('item.replyPosted'), detail: itemRef(it), life: 3000 })
-        return
       }
     }
-    if (String(it.id) === props.id) replyError.value = t('item.replyUnsureFailed')
-    else toast.add({ severity: 'warn', summary: t('item.replyUnsureFailed'), detail: itemRef(it), life: 8000 })
+    if (!unmounted && gen === unsureGen && String(it.id) === props.id) replyError.value = t('item.replyUnsureFailed')
   } finally {
-    unsure.value = false
+    if (gen === unsureGen) {
+      window.clearTimeout(unsureTimer)
+      unsureTimer = undefined
+      unsureResolve = undefined
+      unsure.value = false
+    }
   }
 }
 
@@ -1161,10 +1221,12 @@ dd {
   font-size: calc(12.5px * var(--iw-fs, 1));
   color: var(--iw-warn);
 }
+
 .dirty-hint {
   flex-direction: column;
   align-items: flex-start;
 }
+
 .dirty-files {
   margin: 0;
   padding-left: 18px;
@@ -1173,6 +1235,7 @@ dd {
   max-width: 100%;
   color: var(--iw-text);
 }
+
 .dirty-files code {
   white-space: pre;
 }

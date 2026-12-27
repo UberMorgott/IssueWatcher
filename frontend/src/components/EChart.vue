@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { init, use, type ECharts, type EChartsCoreOption } from 'echarts/core'
-import { BarChart, LineChart, PieChart } from 'echarts/charts'
+import { BarChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import { SVGRenderer } from 'echarts/renderers'
 import { themeVersion } from '../lib/appearance'
 
-use([BarChart, LineChart, PieChart, GridComponent, LegendComponent, TooltipComponent, SVGRenderer])
+use([BarChart, GridComponent, LegendComponent, TooltipComponent, SVGRenderer])
 
 /** Colours resolved from the CSS tokens, so charts follow the theme. */
 export interface ChartTheme {
@@ -19,6 +19,8 @@ export interface ChartTheme {
   warn: string
   /** Accent for series that are not opened/closed flows (per-project bars). */
   primary: string
+  /** Translucent accent tint derived from the active theme. */
+  primarySoft: string
 }
 
 const props = defineProps<{ option: (t: ChartTheme) => EChartsCoreOption; height?: string; label: string }>()
@@ -38,6 +40,7 @@ function themeColors(): ChartTheme {
     closed: v('--iw-chart-closed'),
     warn: v('--iw-warn'),
     primary: v('--iw-primary'),
+    primarySoft: v('--iw-primary-soft'),
   }
 }
 

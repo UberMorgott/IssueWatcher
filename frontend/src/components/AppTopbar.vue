@@ -339,6 +339,7 @@ const accountItems = computed(() => [
   gap: 12px;
   height: var(--iw-topbar);
   padding: 0 var(--iw-gutter);
+
   /* Opaque like the list pages' sticky band under it: scrolled rows never show through. */
   background: var(--iw-bg);
   border-bottom: 1px solid var(--iw-border);
@@ -559,7 +560,7 @@ const accountItems = computed(() => [
 }
 
 .ap-badge.attention {
-  color: #fff;
+  color: var(--iw-on-danger);
   background: var(--iw-danger);
   border-color: var(--iw-danger);
 }
